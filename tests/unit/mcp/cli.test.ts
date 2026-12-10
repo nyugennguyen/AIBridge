@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { parseProfileArg, runMcpServe, runMcpSummary, type McpCliDeps } from "../../../src/cli/mcp.js"
+import { parseProfileArg, parseSummaryFormat, runMcpServe, runMcpSummary, type McpCliDeps } from "../../../src/cli/mcp.js"
 
 const HOME = "/home/test"
 const config = JSON.stringify({
@@ -16,6 +16,7 @@ const config = JSON.stringify({
 
 function deps(fetchImpl: (url: string) => Response, files: Record<string, string>, input: string[] = []) {
   const out: string[] = []
+  const err: string[] = []
   const d: McpCliDeps = {
     tools: {
       fetch: async (url) => fetchImpl(url),
@@ -34,9 +35,9 @@ function deps(fetchImpl: (url: string) => Response, files: Record<string, string
       yield* input
     })(),
     stdout: (t) => out.push(t),
-    stderr: () => {},
+    stderr: (t) => err.push(t),
   }
-  return { d, out: () => out.join("") }
+  return { d, out: () => out.join(""), err: () => err.join("") }
 }
 
 const FILES = {
@@ -54,6 +55,16 @@ describe("parseProfileArg", () => {
     expect(parseProfileArg(["--profile=dev"])).toBe("dev")
     expect(parseProfileArg(["--profile", ""])).toBeUndefined()
     expect(parseProfileArg([])).toBeUndefined()
+  })
+})
+
+describe("parseSummaryFormat", () => {
+  it("defaults to text and parses valid or invalid values", () => {
+    expect(parseSummaryFormat([])).toBe("text")
+    expect(parseSummaryFormat(["--format", "antigravity"])).toBe("antigravity")
+    expect(parseSummaryFormat(["--format=text"])).toBe("text")
+    expect(parseSummaryFormat(["--format", "xml"])).toEqual({ invalid: "xml" })
+    expect(parseSummaryFormat(["--format"])).toEqual({ invalid: "" })
   })
 })
 
@@ -81,5 +92,39 @@ describe("runMcpSummary", () => {
     const { d, out } = deps(() => new Response("{}"), {})
     expect(await runMcpSummary(["--profile", "dev"], d)).toBe(0)
     expect(out()).toBe("")
+  })
+
+  it("emits strict camelCase protojson for --format antigravity", async () => {
+    const { d, out } = deps(
+      (url) =>
+        url.includes("/jobs/aaaaaaaa")
+          ? new Response(JSON.stringify({ status: "running" }))
+          : url.includes("/jobs/")
+            ? new Response(JSON.stringify({ status: "completed" }))
+            : new Response(JSON.stringify({ ok: true })),
+      FILES,
+    )
+    expect(await runMcpSummary(["--profile", "dev", "--format", "antigravity"], d)).toBe(0)
+    const payload = JSON.parse(out()) as { injectSteps: { systemMessage: { systemMessage: string } }[] }
+    expect(Object.keys(payload)).toEqual(["injectSteps"])
+    expect(payload.injectSteps).toHaveLength(1)
+    const msg = payload.injectSteps[0]!.systemMessage.systemMessage
+    expect(msg.split("\n").length).toBeLessThanOrEqual(5)
+    expect(msg).toContain("staging up")
+    expect(msg).toContain("aaaaaaaa@staging:running")
+    expect(msg).toContain("aibridge-dispatch")
+    expect(msg).not.toContain("/aibridge:bridge-send")
+    expect(out()).not.toContain("t0k")
+  })
+
+  it("returns 64 on invalid --format and stays silent on errors in antigravity mode", async () => {
+    const bad = deps(() => new Response("{}"), FILES)
+    expect(await runMcpSummary(["--profile", "dev", "--format", "xml"], bad.d)).toBe(64)
+    expect(bad.out()).toBe("")
+    expect(bad.err()).toContain("invalid --format")
+
+    const errCase = deps(() => new Response("{}"), {})
+    expect(await runMcpSummary(["--profile", "dev", "--format", "antigravity"], errCase.d)).toBe(0)
+    expect(errCase.out()).toBe("")
   })
 })

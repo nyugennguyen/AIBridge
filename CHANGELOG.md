@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [3.2.3] - 2026-12-10
+
+Adds native Antigravity Plugin & MCP Orchestrator support alongside Claude Code, and updates the 3.2.3 → 4.0.0 implementation plans. No config, wire format or contract changes.
+
+### Added
+- **Antigravity Plugin & MCP Orchestrator support.** Added a native Antigravity plugin at `plugins/antigravity/aibridge/` (`plugin.json`, `mcp_config.json`, root `hooks.json`, `rules/AGENTS.md`, `skills/aibridge-dispatch/SKILL.md`), multi-harness `aibr plugin install|uninstall|status antigravity` (wrapping `agy plugin`), `--format antigravity` protojson output on `aibr mcp summary`, and [Antigravity as Orchestrator](Docs/guides/antigravity-orchestrator.md).
+
 ## [3.2.2] - 2026-11-27
 
 `aibr update` now installs, verifies and restarts running bridges; argument errors show the command to type; a stale-lock takeover race is fixed. No config, wire format or contract changes.

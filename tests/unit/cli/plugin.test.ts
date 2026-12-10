@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { parsePluginList, runPluginCommand, type PluginCommandDeps } from "../../../src/cli/plugin.js"
+import { parseAntigravityPluginList, parsePluginList, runPluginCommand, type PluginCommandDeps } from "../../../src/cli/plugin.js"
 import type { ProcessResult, ProcessRunner } from "../../../src/host/types.js"
 
 type Responder = (argv: readonly string[]) => Partial<ProcessResult> | undefined
@@ -144,5 +144,111 @@ describe("aibr plugin status/uninstall claude", () => {
   it("uninstall of a missing plugin is a no-op success", async () => {
     const h = harness((argv) => (argv.includes("uninstall") ? { exitCode: 1, stderr: "Plugin not installed" } : undefined))
     expect(await runPluginCommand(["uninstall", "claude"], h.deps)).toBe(0)
+  })
+})
+
+describe("aibr plugin install/status/uninstall antigravity", () => {
+  const AGY_LIST = JSON.stringify([
+    { name: "demolab", enabled: true, version: "1.1.0", path: "/home/t/.gemini/config/plugins/demolab" },
+    { name: "aibridge", enabled: true, version: "3.2.2", path: "/home/t/.gemini/config/plugins/aibridge" },
+  ])
+
+  it("fresh install checks agy and installs from the bundled plugin directory", async () => {
+    const h = harness(() => ({}))
+    const code = await runPluginCommand(["install", "antigravity"], h.deps)
+    expect(code).toBe(0)
+    expect(joined(h.argvs)).toEqual([
+      "agy --version",
+      "agy plugin help",
+      "agy plugin install /pkg/root/plugins/antigravity/aibridge",
+    ])
+    expect(h.out()).toContain("Installed aibridge for Antigravity")
+  })
+
+  it("is idempotent: already-installed plugin is uninstalled then reinstalled", async () => {
+    let calls = 0
+    const h = harness((argv) => {
+      if (argv[2] === "install") {
+        calls += 1
+        if (calls === 1) return { exitCode: 1, stderr: "Plugin aibridge is already installed" }
+      }
+      return undefined
+    })
+    const code = await runPluginCommand(["install", "antigravity"], h.deps)
+    expect(code).toBe(0)
+    expect(joined(h.argvs)).toEqual([
+      "agy --version",
+      "agy plugin help",
+      "agy plugin install /pkg/root/plugins/antigravity/aibridge",
+      "agy plugin uninstall aibridge",
+      "agy plugin install /pkg/root/plugins/antigravity/aibridge",
+    ])
+  })
+
+  it("surfaces real install failure with exit 1", async () => {
+    const h = harness((argv) => (argv[2] === "install" ? { exitCode: 1, stderr: "permission denied" } : undefined))
+    expect(await runPluginCommand(["install", "antigravity"], h.deps)).toBe(1)
+    expect(h.err()).toContain("permission denied")
+  })
+
+  it("missing agy exits 2 with an install hint", async () => {
+    const h = harness(() => ({ exitCode: null as unknown as number, stderr: "ENOENT" }))
+    expect(await runPluginCommand(["install", "antigravity"], h.deps)).toBe(2)
+    expect(h.err()).toContain("agy")
+  })
+
+  it("too-old agy exits 3 and prints manual copy steps", async () => {
+    const h = harness((argv) => (argv[1] === "plugin" ? { exitCode: 1, stderr: "error: unknown command 'plugin'" } : undefined))
+    expect(await runPluginCommand(["install", "antigravity"], h.deps)).toBe(3)
+    expect(h.err()).toContain("/pkg/root/plugins/antigravity/aibridge")
+    expect(h.err()).toContain("~/.gemini/config/plugins/aibridge")
+  })
+
+  it("rejects unsupported flags for antigravity with usage exit 64", async () => {
+    const h = harness(() => ({}))
+    expect(await runPluginCommand(["install", "antigravity", "--scope", "project"], h.deps)).toBe(64)
+    expect(await runPluginCommand(["install", "antigravity", "--marketplace", "github"], h.deps)).toBe(64)
+    expect(await runPluginCommand(["install", "antigravity", "--deny-secrets"], h.deps)).toBe(64)
+    expect(h.argvs).toHaveLength(0)
+  })
+
+  it("parses agy plugin list --json cleanly", () => {
+    expect(parseAntigravityPluginList(AGY_LIST)).toEqual({
+      installed: true,
+      version: "3.2.2",
+      scope: "user",
+      status: "enabled",
+    })
+    expect(
+      parseAntigravityPluginList(JSON.stringify([{ name: "other", enabled: false, path: "/x/aibridge" }])),
+    ).toEqual({
+      installed: true,
+      version: undefined,
+      scope: "user",
+      status: "disabled",
+    })
+    expect(parseAntigravityPluginList("[]")).toEqual({ installed: false })
+    expect(parseAntigravityPluginList("not json")).toEqual({ installed: false })
+  })
+
+  it("status reports installed version/scope/state and not installed", async () => {
+    const installed = harness((argv) => (argv.includes("list") ? { stdout: AGY_LIST } : undefined))
+    expect(await runPluginCommand(["status", "antigravity"], installed.deps)).toBe(0)
+    expect(installed.out()).toContain("version 3.2.2")
+    expect(installed.out()).toContain("scope user")
+    expect(installed.out()).toContain("enabled")
+
+    const missing = harness((argv) => (argv.includes("list") ? { stdout: "[]" } : undefined))
+    expect(await runPluginCommand(["status", "antigravity"], missing.deps)).toBe(0)
+    expect(missing.out()).toContain("not installed")
+  })
+
+  it("uninstall runs agy plugin uninstall and treats missing as no-op success", async () => {
+    const ok = harness(() => ({}))
+    expect(await runPluginCommand(["uninstall", "antigravity"], ok.deps)).toBe(0)
+    expect(joined(ok.argvs)).toContain("agy plugin uninstall aibridge")
+
+    const missing = harness((argv) => (argv.includes("uninstall") ? { exitCode: 1, stderr: "Plugin not found" } : undefined))
+    expect(await runPluginCommand(["uninstall", "antigravity"], missing.deps)).toBe(0)
   })
 })

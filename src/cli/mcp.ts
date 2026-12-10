@@ -2,10 +2,11 @@
  * `aibr mcp serve|summary` entry points.
  *
  * Registration in src/cli.ts (done by the coordinator):
- *   aibr mcp serve   [--profile <p>]   -> runMcpServe(args)
- *   aibr mcp summary [--profile <p>]   -> runMcpSummary(args)
+ *   aibr mcp serve   [--profile <p>]                                -> runMcpServe(args)
+ *   aibr mcp summary [--profile <p>] [--format text|antigravity]    -> runMcpSummary(args)
  * Both resolve with a process exit code. `serve` never writes to stdout except
- * protocol frames; `summary` always resolves 0 and stays silent on any error.
+ * protocol frames; `summary` always resolves 0 and stays silent on any error
+ * (except usage exit 64 on invalid `--format`).
  */
 import { BridgeTools, TERMINAL_STATUSES, defaultBridgeToolDeps, type BridgeToolDeps } from "../mcp/bridge-tools.js"
 import { McpServer, serveStdio } from "../mcp/server.js"
@@ -40,6 +41,22 @@ export function parseProfileArg(argv: readonly string[]): string | undefined {
   return undefined
 }
 
+export type SummaryFormat = "text" | "antigravity"
+
+/** Pull `--format <v>` / `--format=<v>` out of argv. Defaults to "text". */
+export function parseSummaryFormat(argv: readonly string[]): SummaryFormat | { readonly invalid: string } {
+  let raw: string | undefined
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] as string
+    if (arg === "--format") raw = argv[i + 1] ?? ""
+    else if (arg.startsWith("--format=")) raw = arg.slice("--format=".length)
+  }
+  if (raw === undefined) return "text"
+  const normalized = raw.trim()
+  if (normalized === "text" || normalized === "antigravity") return normalized
+  return { invalid: normalized }
+}
+
 export async function runMcpServe(argv: readonly string[], deps: McpCliDeps = defaultDeps()): Promise<number> {
   const server = new McpServer(new BridgeTools(deps.tools, parseProfileArg(argv)))
   try {
@@ -51,8 +68,13 @@ export async function runMcpServe(argv: readonly string[], deps: McpCliDeps = de
   }
 }
 
-/** SessionStart summary: at most 5 lines; any failure yields no output and exit 0. */
+/** SessionStart summary: at most 5 lines; any runtime failure yields no output and exit 0. */
 export async function runMcpSummary(argv: readonly string[], deps: McpCliDeps = defaultDeps()): Promise<number> {
+  const format = parseSummaryFormat(argv)
+  if (typeof format !== "string") {
+    deps.stderr(`Error: invalid --format "${format.invalid}" (expected text or antigravity)\n`)
+    return 64
+  }
   try {
     const tools = new BridgeTools(deps.tools, parseProfileArg(argv))
     const profile = await tools.loadProfile()
@@ -70,8 +92,17 @@ export async function runMcpSummary(argv: readonly string[], deps: McpCliDeps = 
       return status !== null && status !== undefined && !TERMINAL_STATUSES.has(status) ? [`${entry.job_id.slice(0, 8)}@${entry.target}:${status}`] : []
     })
     if (running.length > 0) lines.push(`Running jobs: ${running.join(", ")}`)
-    lines.push("Use the aibridge-dispatch skill or /aibridge:bridge-send to hand work to a peer.")
-    deps.stdout(lines.slice(0, 5).join("\n") + "\n")
+    const footer =
+      format === "antigravity"
+        ? "Use the aibridge-dispatch skill to hand work to a peer."
+        : "Use the aibridge-dispatch skill or /aibridge:bridge-send to hand work to a peer."
+    lines.push(footer)
+    const text = lines.slice(0, 5).join("\n")
+    if (format === "antigravity") {
+      deps.stdout(JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: text } }] }) + "\n")
+    } else {
+      deps.stdout(text + "\n")
+    }
   } catch {
     // silent by design
   }

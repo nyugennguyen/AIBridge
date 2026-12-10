@@ -163,7 +163,7 @@ This verifies:
 3. Bun test suite execution
 4. Typecheck (`tsc --noEmit`)
 5. Shellcheck and syntax validation of install scripts
-6. Contract parity (`contracts:check`) and CLI smoke checks
+6. Contract parity (`contracts:check`), docs checks (`docs:check`: generated CLI reference, links, skill mirrors) and CLI smoke checks
 7. Package tarball dry-run packaging (`bun pm pack --dry-run`)
 
 ### 2. Version Bump (on `dev`)
@@ -172,7 +172,7 @@ Update the version everywhere it is written out:
 - `package.json`: `"version": "x.y.z"`
 - `src/version.ts`: `CLI_VERSION`, the single source of truth every version report in the CLI reads (splash banner, `--version`, `aibr update`, diagnostics bundle)
 - `scripts/install.sh`: `CLI_VERSION="x.y.z"` and the `nyugennguyen-aibridge-x.y.z.tgz` example in `--help`
-- `plugins/aibridge/.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json`: `"version"`
+- `plugins/aibridge/.claude-plugin/plugin.json`, `plugins/antigravity/aibridge/plugin.json` and `.claude-plugin/marketplace.json`: `"version"`
 - `CHANGELOG.md`: move `## [Unreleased]` entries under `## [x.y.z] - YYYY-MM-DD`
 
 `git grep -n "<old version>"` finds them. The other hits are historical prose ("removed in 3.2.0") and must not be bumped.

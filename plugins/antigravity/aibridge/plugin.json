@@ -1,0 +1,16 @@
+{
+  "name": "aibridge",
+  "displayName": "AIBridge",
+  "version": "3.2.3",
+  "description": "Dispatch work (tests, investigations, fixes) to remote AIBridge worker nodes over Tailscale.",
+  "author": {
+    "name": "AIBridge"
+  },
+  "homepage": "https://github.com/nyugennguyen/AIBridge",
+  "repository": "https://github.com/nyugennguyen/AIBridge",
+  "suggestedPrompts": [
+    "List reachable AIBridge worker peers and their capabilities",
+    "Run integration tests for this branch on our staging worker",
+    "Investigate a failure on a remote AIBridge worker node"
+  ]
+}

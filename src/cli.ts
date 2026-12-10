@@ -302,8 +302,8 @@ function helpText(): string {
     "  verify   Validate role-specific dependencies, bearer token, and config",
     "  update   Install the latest version from npm and restart running bridges",
     "  bundle   Generate diagnostic support bundle",
-    "  plugin   Install/remove the AIBridge plugin for Claude Code",
-    "  mcp      MCP server used by the Claude Code plugin (serve, summary)",
+    "  plugin   Install/remove the AIBridge plugin (Claude Code, Antigravity)",
+    "  mcp      MCP server used by orchestrator plugins (serve, summary)",
     "  discover List tailnet peers and probe their /health (read-only)",
     "  enroll   Pair nodes with a one-time code (issue, join, list, revoke)",
     "  approve  Approve a job held for operator approval (on the worker node)",
@@ -418,23 +418,26 @@ const COMMAND_HELP: Readonly<Record<string, readonly string[]>> = {
     "",
   ],
   plugin: [
-    `${PROG} plugin — manage the AIBridge plugin for Claude Code`,
+    `${PROG} plugin — manage the AIBridge plugin for Claude Code or Antigravity`,
     "",
     "Usage:",
-    `  ${PROG} plugin install claude   [--scope user|project|local] [--marketplace bundled|github]`,
-    `  ${PROG} plugin uninstall claude [--scope user|project|local]`,
-    `  ${PROG} plugin status claude`,
+    `  ${PROG} plugin install <claude|antigravity>   [--scope user|project|local] [--marketplace bundled|github]`,
+    `  ${PROG} plugin uninstall <claude|antigravity> [--scope user|project|local]`,
+    `  ${PROG} plugin status <claude|antigravity>`,
     "",
-    "Uses the official `claude plugin` CLI; never edits ~/.claude files directly.",
-    "Exit codes: 0 ok, 1 failure, 2 claude missing, 3 claude too old, 64 usage.",
+    "Uses the official `claude plugin` or `agy plugin` CLI; never edits ~/.claude or ~/.gemini files directly.",
+    "Antigravity uses --scope user and the bundled plugin directory (`plugins/antigravity/aibridge`).",
+    "Exit codes: 0 ok, 1 failure, 2 claude/agy missing, 3 claude/agy too old, 64 usage.",
     "",
   ],
   mcp: [
-    `${PROG} mcp — stdio MCP server for the Claude Code plugin`,
+    `${PROG} mcp — stdio MCP server for orchestrator plugins`,
     "",
     "Usage:",
-    `  ${PROG} mcp serve   [--profile <name>]   MCP over stdin/stdout (started by Claude Code)`,
-    `  ${PROG} mcp summary [--profile <name>]   one-shot peer/job summary (SessionStart hook)`,
+    `  ${PROG} mcp serve   [--profile <name>]                             MCP over stdin/stdout (started by the client)`,
+    `  ${PROG} mcp summary [--profile <name>] [--format text|antigravity] one-shot peer/job summary (SessionStart hook)`,
+    "",
+    "Profile resolution: --profile, then AIBR_PROFILE, then the only profile on disk.",
     "",
   ],
   update: [
@@ -493,7 +496,8 @@ function nextStepsText(profile: string, role: string | undefined, daemonStarted:
   if (role === "orchestrator" || role === "both") {
     lines.push(
       `  ${PROG} plugin install claude      # add the AIBridge plugin to Claude Code (no supervisor unit is needed here)`,
-      "  Then, in Claude Code, ask it to dispatch work to a peer (e.g. \"run the tests on staging\").",
+      `  ${PROG} plugin install antigravity # or add the AIBridge plugin to Antigravity`,
+      "  Then, in your orchestrator session, ask it to dispatch work to a peer (e.g. \"run the tests on staging\").",
     )
   }
   lines.push("")

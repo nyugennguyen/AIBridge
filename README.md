@@ -196,27 +196,28 @@ aibr ping staging-vps
 aibr send staging-vps "Run the tests and report failures." --capability run-tests
 ```
 
-`aibr ping` is the proof that two machines work together: it reports the round trip, whether the worker's `/report` reached this machine, and what the peer accepts (capabilities and allowlisted project directories). `aibr send` fills in `source_agent_id`, `target_agent_id`, `callback_url`, `job_id` and the request signature; `--capability` defaults to the peer's read-only `investigate`, and `--project` to the peer's only project (or the one named like your current repository). It waits for the result and prints the summary and findings (`--no-wait` to return after dispatch). From Claude Code, the AIBridge plugin does the same (see below).
+`aibr ping` is the proof that two machines work together: it reports the round trip, whether the worker's `/report` reached this machine, and what the peer accepts (capabilities and allowlisted project directories). `aibr send` fills in `source_agent_id`, `target_agent_id`, `callback_url`, `job_id` and the request signature; `--capability` defaults to the peer's read-only `investigate`, and `--project` to the peer's only project (or the one named like your current repository). It waits for the result and prints the summary and findings (`--no-wait` to return after dispatch). From Claude Code or Antigravity, the AIBridge plugin does the same (see below).
 
 ---
 
-## Claude Code
+## Claude Code & Antigravity
 
 ### As the orchestrator (plugin)
 
 ```bash
-aibr plugin install claude      # or: install.sh --role orchestrator --with-claude-plugin
+aibr plugin install claude        # or: install.sh --role orchestrator --with-claude-plugin
+aibr plugin install antigravity   # native Antigravity plugin (agy CLI / IDE / Antigravity 2.0)
 aibr plugin status claude
 ```
 
-This registers the plugin bundled in the npm package through the official `claude plugin` CLI; it never edits `~/.claude` files. In Claude Code you then get:
+This registers the plugin bundled in the npm package through the official `claude plugin` or `agy plugin` CLI; it never edits `~/.claude` or `~/.gemini` files directly. In your orchestrator session you then get:
 
 - MCP tools `bridge_peers`, `bridge_dispatch`, `bridge_status`, `bridge_await`, `bridge_result`, `bridge_events` and `bridge_cancel` (cancels only jobs this node dispatched; needs signed requests). There is deliberately no approve tool: approval stays with the operator.
 - The `aibridge-dispatch` skill, which pushes the branch, dispatches with the commit sha, waits and reads the findings.
-- `/aibridge:bridge-send <peer> <capability> <task>` and `/aibridge:bridge-status`.
+- `/aibridge:bridge-send <peer> <capability> <task>` and `/aibridge:bridge-status` (Claude Code).
 - A short summary of peers and running jobs at session start.
 
-Ask Claude something like *"run the integration tests on staging-vps for this branch and fix what fails"*. Details: [Claude Code as Orchestrator](Docs/guides/claude-code-orchestrator.md).
+Ask Claude or Antigravity something like *"run the integration tests on staging-vps for this branch and fix what fails"*. Details: [Claude Code as Orchestrator](Docs/guides/claude-code-orchestrator.md) and [Antigravity as Orchestrator](Docs/guides/antigravity-orchestrator.md).
 
 ### As a worker runtime
 
@@ -325,8 +326,8 @@ bun remove -g @nyugennguyen/aibridge
 | `aibr job <id>` | Shows one job; `--events` prints what it did, `-f` follows it until it ends. | Optional |
 | `aibr cancel <id>` | Cancels one job (asks first; `--yes`). Not `aibr stop`, which stops the service or every job. | Optional |
 | `aibr attach <id>` | Read-only `aibr job <id> --events -f`; attaches no terminal. | Optional |
-| `aibr plugin` | Installs, removes or reports the Claude Code plugin (`install\|uninstall\|status claude`). | No |
-| `aibr mcp` | MCP server used by the Claude Code plugin (`serve`, `summary`). | Optional |
+| `aibr plugin` | Installs, removes or reports the AIBridge plugin (`install\|uninstall\|status claude\|antigravity`). | No |
+| `aibr mcp` | MCP server used by orchestrator plugins (`serve`, `summary`). | Optional |
 | `aibr update` | Checks for and installs latest version. | Optional |
 | `aibr bundle` | Generates a redacted diagnostic support bundle. | **Yes** |
 | `aibr discover` | Lists tailnet peers and probes each peer's `/health`. | Optional |
@@ -344,6 +345,7 @@ Comprehensive documentation is organized around clear user needs in [`Docs/`](Do
 - [**Current Architecture**](Docs/architecture/current-state.md) — Authoritative guide to components, trust boundaries, and persistence.
 - [**Architecture Decisions (ADRs)**](Docs/adr/README.md) — Index of all 16 architectural decision records.
 - [**Claude Code as Orchestrator**](Docs/guides/claude-code-orchestrator.md) — Installing and using the AIBridge Claude Code plugin.
+- [**Antigravity as Orchestrator**](Docs/guides/antigravity-orchestrator.md) — Installing and using the AIBridge Antigravity plugin.
 - [**Pairing Guide**](Docs/guides/pairing.md) — Signed requests and `aibr enroll`.
 - [**Claude Dev → Staging Runbook**](Docs/runbooks/claude-dev-staging.md) — End-to-end setup of a Claude Code orchestrator and a staging worker.
 - [**Configuration Guide**](Docs/guides/configuration.md) — Complete `config.json` schema, XDG directories, and token rotation.

@@ -1,23 +1,23 @@
-# AIBridge Master Plan: 3.3.0 → 4.0.0
+# AIBridge Master Plan: 3.2.3 → 4.0.0
 
 - **Status:** Proposed
 - **Baseline:** v3.2.2 (2026-11-27)
 - **Owner:** maintainer
-- **Companion docs:** `v3.3.0-plan.md`, `v3.4.0-plan.md`, `v3.5.0-plan.md`, `v3.6-to-4.0-outline.md`
+- **Companion docs:** `v3.2.3-plan.md`, `v3.3.0-plan.md`, `v3.4.0-plan.md`, `v3.5.0-plan.md`, `v3.6-to-4.0-outline.md`
 - **Design review page:** "AIBridge × Agent view" artifact (architecture, job sequence, approval flow, roadmap)
 - **Supersedes:** §7 of `v3.2.0-plan.md` as the roadmap of record. Ordering and the ADR 0016 wire/delete deadlines are kept. New items are marked **[new]**.
 
 ---
 
-## 1. How to use these documents in Claude Code
+## 1. How to use these documents
 
-1. Put this file and the version plans in `Docs/implementation-plans/`.
-2. Work one **task** per session, or one **epic** per session when its tasks are small. Every task has an ID such as `3.3-E1-T4`.
-3. Start each session with:
+1. Keep this file and the version plans in `Docs/implementation-plans/Plan 3.3.0 to future/`.
+2. Work one **task** per session, or one **epic** per session when its tasks are small. Every task has an ID such as `3.2.3-T1` or `3.3-E1-T4`.
+3. Start each session (Claude Code or Antigravity) with:
 
    ```text
-   Read Docs/implementation-plans/master-plan.md (sections 3, 4, 7, 8) and
-   Docs/implementation-plans/v3.3.0-plan.md. Do task 3.3-E1-T4 only.
+   Read "Docs/implementation-plans/Plan 3.3.0 to future/master-plan.md" (sections 3, 4, 7, 8) and
+   "Docs/implementation-plans/Plan 3.3.0 to future/v3.3.0-plan.md". Do task 3.3-E1-T4 only.
    Use the model and effort listed for it. Stop when its "Verify" column passes,
    then update the task's status in the plan and add a CHANGELOG [Unreleased] line.
    ```
@@ -34,7 +34,7 @@ The owner's requirements V0 to V5 come from `v3.2.0-plan.md` §2.1. G1 to G3 com
 | ID | Requirement | Version |
 |---|---|---|
 | V0 | Every node runs `aibr serve`. Node `role` is dropped. A node can receive reports and be woken | 3.3.0 |
-| V1 | The orchestrator is chosen per project (Claude, Codex or OpenCode). Workers run Claude, Codex or OpenCode | 3.3.0 |
+| V1 | The orchestrator is chosen per project (Claude, Antigravity, Codex or OpenCode). Workers run Claude, Codex or OpenCode | 3.2.3 (Antigravity plugin), 3.3.0 |
 | V4 | No polling. aibr tracks jobs and pushes status and results to the requester, then wakes the orchestrator | 3.3.0 |
 | V3 | Shared project memory that travels with the job | 3.4.0 |
 | V2 | Cumulative budgets and limits, enforced on the worker | 3.4.0 |
@@ -45,7 +45,7 @@ The owner's requirements V0 to V5 come from `v3.2.0-plan.md` §2.1. G1 to G3 com
 
 Non-goals:
 
-- No own TUI or chat UI. Claude Code, the desktop app, agent view and Remote Control are the UI.
+- No own TUI or chat UI. Existing agent harnesses (Claude Code, Antigravity, Codex, OpenCode, plus desktop, agent view and Remote Control) are the UI.
 - No central relay that can approve for every node.
 - No kernel, mesh leases or rule engine. These were removed in 3.2.0.
 
@@ -64,7 +64,7 @@ Non-goals:
 ```mermaid
 flowchart LR
   subgraph DEV["Dev node (accept_jobs: false)"]
-    AV["Agent view<br/>claude agents"] --> ORC["Orchestrator sessions<br/>(Claude / Codex / OpenCode)"]
+    AV["Orchestrator harness<br/>(Claude Code / Antigravity / Codex / OpenCode)"] --> ORC["Orchestrator sessions<br/>(Claude / Antigravity / Codex / OpenCode)"]
     ORC -- "MCP stdio: bridge_*" --> MCP["aibr mcp"]
     MCP --> SRVD["aibr serve (dev)"]
     SRVD --- DL["Dispatch ledger<br/>(jobs I sent)"]
@@ -116,10 +116,11 @@ flowchart LR
 
 | Version | Theme | Epics | Size (1 dev) | Exit criteria |
 |---|---|---|---|---|
-| **3.3.0** | Every node is a bridge; results come back on their own | V0, V1 + runner generalization, G2 runtime parity, V4 events/push/wake, G3 `display_state` | 4–6 weeks | An orchestrator dispatches to Claude, Codex and OpenCode workers. It is woken with the result without calling `bridge_await`. ADR 0016 rows for `memory` (handoff), `event-store` and `codex-adapter` are wired |
+| **3.2.3** | Antigravity as a main orchestrator alongside Claude | Native Antigravity plugin (`plugins/antigravity/aibridge`), protojson `SessionStart` summary, multi-harness `aibr plugin` CLI | 2–3 days | `aibr plugin install antigravity` installs and `agy plugin validate --strict` passes. An Antigravity session dispatches jobs through `aibr mcp serve` |
+| **3.3.0** | Every node is a bridge; results come back on their own | V0, V1 + runner generalization, G2 runtime parity, V4 events/push/wake, G3 `display_state` | 4–6 weeks | An orchestrator dispatches to Claude, Codex and OpenCode workers. Claude and Antigravity orchestrators are woken with the result without calling `bridge_await`. ADR 0016 rows for `memory` (handoff), `event-store` and `codex-adapter` are wired |
 | **3.4.0** | Context travels with the job; spending has ceilings; approve without SSH | V3 memory, V2 budgets, G1 core (operator key, signed remote approve, `aibr approve --node`) | 4–5 weeks | A job carries a bounded context snapshot and returns memory proposals. The worker refuses over-budget triggers. An operator approves from the dev machine with a pinned operator key. `src/context` is wired |
-| **3.5.0** | Notifications, and approval on the screen you are already using | V5 L1 + L2, approval queue, MCP elicitation approval, passkey page, `aibr` channel, OSC 7501 | 3–4 weeks | Awaiting-approval jobs pop up as a dialog in the orchestrator session and in chat. High-risk capabilities require a passkey. `src/notifications` is wired |
-| 3.6.0 | Many workers, many projects | Worker pools, fair queueing, `depends_on` for approval-gated jobs, pair-debug mode, Codex/OpenCode plugins | outline | — |
+| **3.5.0** | Notifications, and approval on the screen you are already using | V5 L1 + L2, approval queue, MCP elicitation approval, passkey page, `aibr` channel, OSC 7501 | 3–4 weeks | Awaiting-approval jobs surface in the orchestrator session (elicitation dialog where supported; hook/channel notice + passkey/CLI fallback across Claude and Antigravity) and in chat. High-risk capabilities require a passkey. `src/notifications` is wired |
+| 3.6.0 | Many workers, many projects | Worker pools, fair queueing, `depends_on` for approval-gated jobs, pair-debug mode, Antigravity/Codex/OpenCode marketplace publishing | outline | — |
 | 3.7.0 | Observability and audit | OpenTelemetry, read-only status page, `aibr audit`, signed releases/SBOM | outline | — |
 | 4.0.0 | Protocol stability | contracts v2 freeze, drop `request_signing: off`/shared token/`role`, router-mode decision | outline | — |
 
@@ -136,7 +137,7 @@ flowchart TD
   V4 --> AQ["3.5 approval queue"]
   ADR17["3.4 ADR 0017 accepted"] --> OK["3.4 operator key + signed approve"]
   OK --> AQ
-  CH["3.3 MCP channel push"] --> CHN["3.5 aibr channel notifications"]
+  CH["3.3 MCP channel push"] --> CHN["3.5 channel notifications"]
   MCPT["3.5 MCP bidirectional transport"] --> EL["3.5 elicitation approval"]
   AQ --> EL
   OK --> PK["3.5 passkey page"]
@@ -159,12 +160,12 @@ flowchart TD
 | ADR | Title | Needed before | Owner model |
 |---|---|---|---|
 | 0018 | Job events on the event store, and status events to the requester | 3.3-E4 | Opus, high |
-| 0019 | Waking the orchestrator (channels, inbox, resume) per client | 3.3-E4-T8 | Opus, high |
+| 0019 | Waking the orchestrator (channels, Antigravity hooks/LS, inbox, resume) and per-harness capability matrix | 3.3-E4-T8 | Opus, high |
 | 0020 | One runner for all runtimes; capability profiles per runtime | 3.3-E2 | Opus, high |
 | 0017 | Remote approval: operator keys, signed approvals, `approval.remote`, chat approvals (amends ADR 0013) | 3.4-E3 | Opus, xhigh |
 | 0021 | Memory travels with the job: snapshot and proposal contracts | 3.4-E1 | Opus, high |
 | 0022 | Budget ledger on the worker | 3.4-E2 | Opus, medium |
-| 0023 | Approval surfaces: elicitation, passkey page, channel (implements 0017) | 3.5-E3 | Opus, high |
+| 0023 | Approval surfaces per harness: elicitation, passkey page, channel/hook notices (implements 0017) | 3.5-E3 | Opus, high |
 
 ADR 0017 keeps its number from `v3.2.0-plan.md`. Its scope grows from "chat approval" to "remote approval". It must be **Accepted in 3.4.0**, before signed remote approve ships.
 
@@ -172,13 +173,13 @@ ADR 0017 keeps its number from `v3.2.0-plan.md`. Its scope grows from "chat appr
 
 | Risk | Impact | Mitigation | Owner task |
 |---|---|---|---|
-| Claude Code wake-up mechanisms (Channels, inbox socket) are research preview and may change | V4 wake breaks | Keep `bridge_await` as fallback. Run live tests weekly. Wake the OpenCode client first | 3.3-S1, 3.3-E4-T8 |
+| Claude Code wake-up mechanisms (Channels, inbox socket) are research preview and may change | V4 wake breaks | Keep `bridge_await` as fallback. Run live tests weekly. Wake Antigravity and OpenCode clients independently | 3.3-S1, 3.3-E4-T8 |
 | Hand-written MCP server lacks server-initiated requests | Elicitation impossible | Transport refactor (3.5-E3-T1) before elicitation | 3.5-E3 |
 | Remote approval concentrates power on the dev machine | Compromised laptop approves jobs | `approval.remote` off by default and enabled per capability. Passkey for high-risk capabilities. `remote: false` on critical nodes | ADR 0017 |
 | Codex CLI flags drifted since 0.155.1 | Codex worker fails | Spike S2 on the current CLI before wiring | 3.3-S2 |
 | OpenCode lacks per-session tool permissions | No real capability profiles | Spike S3. Fall back to an OpenCode agent definition per capability | 3.3-S3 |
 | Contracts v1 changes (job events, snapshot, approval) break older peers | Mixed-version tailnet | Additive fields only; version gates in `/health`; CHANGELOG upgrade notes | each version |
-| Scope creep in 3.3.0 (largest release) | Slip | Cut G3 or Codex-orchestrator plugin to 3.3.1 if over 6 weeks | release owner |
+| Scope creep in 3.3.0 (largest release) | Slip | Keep Claude + Antigravity above the cut line; cut G3, Codex/OpenCode orchestrator setup, or OpenCode worker parity to 3.3.1 if over 6 weeks | release owner |
 
 ## 7. Model and effort policy
 
@@ -205,7 +206,7 @@ Size column in the version plans: **S** ≤ 0.5 day, **M** 1–2 days, **L** 3�
 
 ## 9. Glossary
 
-- **Orchestrator:** the agent session that dispatches and evaluates work (Claude Code, Codex or OpenCode client).
+- **Orchestrator:** the agent session that dispatches and evaluates work (Claude Code, Antigravity, Codex or OpenCode client).
 - **Worker:** a node with `accept_jobs: true` that runs jobs.
 - **Dispatch ledger:** the requester-side durable record of jobs this node sent (replaces `mcp-jobs.json`).
 - **Operator key:** a human-held ed25519 key, distinct from the node key, used to sign approvals. Its public part is pinned on workers.

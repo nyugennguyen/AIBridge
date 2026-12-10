@@ -1,0 +1,11 @@
+{
+  "aibridge-summary": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "aibr mcp summary --format antigravity 2>/dev/null || true",
+        "timeout": 5
+      }
+    ]
+  }
+}

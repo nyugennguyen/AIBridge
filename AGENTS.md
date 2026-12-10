@@ -172,7 +172,7 @@ Update the version everywhere it is written out:
 - `package.json`: `"version": "x.y.z"`
 - `src/version.ts`: `CLI_VERSION`, the single source of truth every version report in the CLI reads (splash banner, `--version`, `aibr update`, diagnostics bundle)
 - `scripts/install.sh`: `CLI_VERSION="x.y.z"` and the `nyugennguyen-aibridge-x.y.z.tgz` example in `--help`
-- `plugins/aibridge/.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json`: `"version"`
+- `plugins/aibridge/.claude-plugin/plugin.json`, `plugins/antigravity/aibridge/plugin.json` and `.claude-plugin/marketplace.json`: `"version"`
 - `CHANGELOG.md`: move `## [Unreleased]` entries under `## [x.y.z] - YYYY-MM-DD`
 
 `git grep -n "<old version>"` finds them. The other hits are historical prose ("removed in 3.2.0") and must not be bumped.

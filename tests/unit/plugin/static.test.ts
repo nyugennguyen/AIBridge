@@ -67,3 +67,69 @@ describe("claude plugin static contract", () => {
     expect(pkg.files).toContain(".claude-plugin")
   })
 })
+
+const ANTIGRAVITY_ALLOWED_KEYS = new Set([
+  "name",
+  "displayName",
+  "version",
+  "description",
+  "logo",
+  "suggestedPrompts",
+  "author",
+  "homepage",
+  "repository",
+  "disabled",
+])
+
+describe("antigravity plugin static contract", () => {
+  const pkg = json("package.json")
+  const plugin = json("plugins/antigravity/aibridge/plugin.json")
+
+  it("plugin.json has the required shape and only allowed Antigravity keys", () => {
+    expect(plugin.name).toBe("aibridge")
+    expect(plugin.version).toBe(pkg.version)
+    expect(plugin.version).toBe(CLI_VERSION)
+    expect(typeof plugin.description).toBe("string")
+    expect(Array.isArray(plugin.suggestedPrompts)).toBe(true)
+    expect(plugin.suggestedPrompts.length).toBeGreaterThanOrEqual(1)
+    expect(plugin.suggestedPrompts.length).toBeLessThanOrEqual(3)
+    for (const key of Object.keys(plugin)) {
+      expect(ANTIGRAVITY_ALLOWED_KEYS.has(key)).toBe(true)
+    }
+  })
+
+  it("mcp_config.json launches aibr mcp serve and contains no secrets or Claude templates", () => {
+    const raw = read("plugins/antigravity/aibridge/mcp_config.json")
+    const mcp = JSON.parse(raw)
+    expect(mcp.mcpServers.aibridge.command).toBe("aibr")
+    expect(mcp.mcpServers.aibridge.args).toEqual(["mcp", "serve"])
+    expect(mcp.mcpServers.aibridge.env).toBeUndefined()
+    expect(raw).not.toContain("${user_config")
+    expect(raw).not.toMatch(/token|secret|password|bearer/i)
+  })
+
+  it("root hooks.json uses SessionStart --format antigravity with an explicit short timeout", () => {
+    const hooks = json("plugins/antigravity/aibridge/hooks.json")
+    const summaryHook = hooks["aibridge-summary"] as { SessionStart?: { timeout?: number; command: string }[] }
+    expect(Array.isArray(summaryHook?.SessionStart)).toBe(true)
+    expect(summaryHook.SessionStart!.length).toBeGreaterThan(0)
+    for (const hook of summaryHook.SessionStart!) {
+      expect(hook.timeout).toBeGreaterThan(0)
+      expect(hook.timeout).toBeLessThanOrEqual(10)
+      expect(hook.command).toContain("aibr mcp summary --format antigravity")
+    }
+  })
+
+  it("rules/AGENTS.md is plain markdown without frontmatter and preserves safety invariants", () => {
+    const rules = read("plugins/antigravity/aibridge/rules/AGENTS.md")
+    expect(rules.startsWith("---")).toBe(false)
+    expect(rules).toMatch(/approval_required/)
+    expect(rules).toMatch(/untrusted/i)
+  })
+
+  it("skills/aibridge-dispatch/SKILL.md stays byte-identical to the Claude plugin skill", () => {
+    const claudeSkill = read("plugins/aibridge/skills/aibridge-dispatch/SKILL.md")
+    const agySkill = read("plugins/antigravity/aibridge/skills/aibridge-dispatch/SKILL.md")
+    expect(agySkill).toBe(claudeSkill)
+  })
+})

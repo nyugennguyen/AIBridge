@@ -37,7 +37,7 @@ $$\text{allowed} \cap \text{roleAllowed} \cap \neg\text{denied}$$
 
 ## 3. Operator Interface (Herdr and `aibr tui` removed)
 
-The Herdr workspace backend was removed in 3.1.1 and the `aibr tui` stub in 3.2.0 (ADR 0014). Claude Code with the AIBridge plugin dispatches and follows jobs ([Claude Code as Orchestrator](claude-code-orchestrator.md)). The operator actions that must stay outside Claude run on the worker with the CLI:
+The Herdr workspace backend was removed in 3.1.1 and the `aibr tui` stub in 3.2.0 (ADR 0014). Claude Code ([Claude Code as Orchestrator](claude-code-orchestrator.md)) and Antigravity ([Antigravity as Orchestrator](antigravity-orchestrator.md)) with the AIBridge plugin dispatch and follow jobs. The operator actions that must stay outside the orchestrator run on the worker with the CLI:
 
 ```bash
 aibr jobs pending --profile <name>

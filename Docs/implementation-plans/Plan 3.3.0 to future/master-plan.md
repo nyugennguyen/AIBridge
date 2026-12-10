@@ -202,6 +202,7 @@ Size column in the version plans: **S** ≤ 0.5 day, **M** 1–2 days, **L** 3�
 - New behaviour has unit tests. Routes and runners also have integration tests. Runtime-facing changes have a `tests/live` case gated by an env var.
 - Security-relevant changes update `Docs/security/` and the threat model.
 - `CHANGELOG.md` `[Unreleased]` has an entry. User-visible breaking changes are under **BREAKING** with a one-line migration.
+- Before cutting a release, review and update `README.md` and the runbooks under `Docs/runbooks/` so they match the shipped version.
 - The plan's task row is marked done with the PR number.
 
 ## 9. Glossary

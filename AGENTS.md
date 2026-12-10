@@ -168,6 +168,8 @@ This verifies:
 
 ### 2. Version Bump (on `dev`)
 
+> **Pre-release docs reminder:** Before cutting any release, review and update `README.md` (highlights, supported harnesses, CLI/install examples, architecture) and the relevant runbooks under `Docs/runbooks/` (e.g., `Docs/runbooks/claude-dev-staging.md`, `Docs/runbooks/README.md`) so they match the release being shipped.
+
 Update the version everywhere it is written out:
 - `package.json`: `"version": "x.y.z"`
 - `src/version.ts`: `CLI_VERSION`, the single source of truth every version report in the CLI reads (splash banner, `--version`, `aibr update`, diagnostics bundle)

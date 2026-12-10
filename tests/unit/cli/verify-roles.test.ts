@@ -152,10 +152,23 @@ describe("runVerify per node role", () => {
     expect(report.ok).toBe(true)
   })
 
-  it("orchestrator: fails when claude is missing", async () => {
+  it("orchestrator: accepts agy when claude is missing", async () => {
+    const { report, probed } = await verifyWith(
+      { ...baseConfig, role: "orchestrator" },
+      ["agy", "tailscale"],
+    )
+
+    expect(probed).toEqual(["which claude", "which agy", "which tailscale"])
+    expect(report.checks.find((c) => c.name === "prereq-agy")?.status).toBe("pass")
+    expect(report.ok).toBe(true)
+  })
+
+  it("orchestrator: fails when neither claude nor agy is present", async () => {
     const { report } = await verifyWith({ ...baseConfig, role: "orchestrator" }, ["tailscale"])
 
     expect(report.ok).toBe(false)
-    expect(report.checks.find((c) => c.name === "prereq-claude")?.status).toBe("fail")
+    const missing = report.checks.find((c) => c.name === "prereq-claude|agy")
+    expect(missing?.status).toBe("fail")
+    expect(missing?.message).toBe("Dependency claude or agy: missing")
   })
 })

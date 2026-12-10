@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+- **Antigravity installer, init, and branded logo.** Added `--with-antigravity-plugin` / `--without-antigravity-plugin` to `scripts/install.sh`, added `aibr plugin install antigravity` to `aibr init` orchestrator next steps, bundled `plugins/antigravity/aibridge/assets/logo.svg`, and updated runbooks (`Docs/runbooks/claude-dev-staging.md`, `Docs/runbooks/README.md`).
+
+### Fixed
+- **Antigravity-only orchestrator prerequisite checks.** `aibr verify`, `aibr doctor`, `aibr setup`, and `scripts/install.sh` now accept either `claude` or `agy` (`claude|agy`) on `orchestrator` and `both` nodes instead of failing when `claude` is absent.
+
 ## [3.2.3] - 2026-12-10
 
 Adds native Antigravity Plugin & MCP Orchestrator support alongside Claude Code, and updates the 3.2.3 → 4.0.0 implementation plans. No config, wire format or contract changes.

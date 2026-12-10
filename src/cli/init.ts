@@ -329,7 +329,10 @@ export async function runInitCommand(argv: readonly string[], deps: InitCliDeps)
     next.push(`  aibr ping ${peerId} --profile ${profile}`)
     next.push(`  aibr send ${peerId} "summarise the last commit" --profile ${profile}`)
   }
-  if (role !== "worker") next.push("  aibr plugin install claude      # lets Claude Code dispatch to your workers")
+  if (role !== "worker") {
+    next.push("  aibr plugin install claude        # lets Claude Code dispatch to your workers")
+    next.push("  aibr plugin install antigravity   # or lets Antigravity dispatch to your workers")
+  }
   deps.write(`${next.join("\n")}\n`)
   return failed ? 1 : 0
 }

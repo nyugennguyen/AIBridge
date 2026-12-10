@@ -2,6 +2,7 @@
   "name": "aibridge",
   "displayName": "AIBridge",
   "version": "3.2.3",
+  "logo": "assets/logo.svg",
   "description": "Dispatch work (tests, investigations, fixes) to remote AIBridge worker nodes over Tailscale.",
   "author": {
     "name": "AIBridge"

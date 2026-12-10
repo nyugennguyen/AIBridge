@@ -221,6 +221,7 @@ describe("runInitCommand", () => {
     expect(h.calls).toEqual(["setup", "join"])
     expect(h.joins).toEqual([{ code: "CODE-2", adopt: false }])
     expect(h.text()).toContain("aibr plugin install claude")
+    expect(h.text()).toContain("aibr plugin install antigravity")
   })
 
   it("an orchestrator may skip pairing with Enter", async () => {

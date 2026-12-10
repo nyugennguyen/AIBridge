@@ -100,18 +100,24 @@ const INSTALL_CMD_TABLE: Record<OsFamily, Record<string, readonly string[] | nul
     tmux: ["brew", "install", "tmux"],
     opencode: null,
     claude: null,
+    agy: null,
+    "claude|agy": null,
     tailscale: ["brew", "install", "tailscale"],
   },
   debian: {
     tmux: ["apt-get", "install", "-y", "tmux"],
     opencode: null,
     claude: null,
+    agy: null,
+    "claude|agy": null,
     tailscale: ["tailscale", "install-from-source", "--confirm", "--prefix=/usr/local"],
   },
   ubuntu: {
     tmux: ["apt-get", "install", "-y", "tmux"],
     opencode: null,
     claude: null,
+    agy: null,
+    "claude|agy": null,
     tailscale: ["tailscale", "install-from-source", "--confirm", "--prefix=/usr/local"],
   },
 }
@@ -153,13 +159,29 @@ async function checkPrereqs(
   prereqs: readonly string[],
 ): Promise<CheckPlan[]> {
   const plans: CheckPlan[] = []
-  for (const name of prereqs) {
-    const installed = await isInstalled(runner, name)
-    plans.push({
-      name,
-      installed,
-      installCmd: installed ? null : getInstallCmd(os, name),
-    })
+  for (const spec of prereqs) {
+    const candidates = spec.split("|")
+    if (candidates.length === 1) {
+      const installed = await isInstalled(runner, spec)
+      plans.push({
+        name: spec,
+        installed,
+        installCmd: installed ? null : getInstallCmd(os, spec),
+      })
+      continue
+    }
+    let matched: string | null = null
+    for (const candidate of candidates) {
+      if (await isInstalled(runner, candidate)) {
+        matched = candidate
+        break
+      }
+    }
+    if (matched !== null) {
+      plans.push({ name: matched, installed: true, installCmd: null })
+    } else {
+      plans.push({ name: spec, installed: false, installCmd: getInstallCmd(os, spec) })
+    }
   }
   return plans
 }

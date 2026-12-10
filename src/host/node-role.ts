@@ -3,8 +3,8 @@
  *
  * - `worker`       receives jobs and runs them with a local agent runtime
  *                  (`opencode` or `claude`). The released behaviour.
- * - `orchestrator` dispatches work from Claude Code; it runs no runtime of its
- *                  own, so it needs neither opencode nor a supervisor unit.
+ * - `orchestrator` dispatches work from Claude Code or Antigravity; it runs no
+ *                  runtime of its own, so it needs neither opencode nor a supervisor unit.
  * - `both`         the union of the two.
  *
  * Written into the profile as top-level `role` and `runtime: { kind }` keys.
@@ -21,6 +21,7 @@ export type RuntimeKind = (typeof RUNTIME_KINDS)[number]
 
 export const DEFAULT_NODE_ROLE: NodeRole = "worker"
 export const DEFAULT_RUNTIME_KIND: RuntimeKind = "opencode"
+export const ORCHESTRATOR_CLI_PREREQ = "claude|agy"
 
 /** Parse an operator's answer or a config value; `null` when it is neither. */
 export function parseNodeRole(raw: unknown): NodeRole | null {
@@ -72,14 +73,16 @@ export function nodeRoleFromConfig(config: Record<string, unknown> | null | unde
  *
  * worker + opencode → opencode, tailscale
  * worker + claude   → claude, tailscale
- * orchestrator      → claude, tailscale
- * both              → runtime, claude, tailscale (de-duplicated)
+ * orchestrator      → claude|agy, tailscale
+ * both + claude     → claude, tailscale
+ * both + opencode   → opencode, claude|agy, tailscale
  */
 export function prereqsFor(role: NodeRole, runtime: RuntimeKind | null): readonly string[] {
-  const worker = [runtime ?? DEFAULT_RUNTIME_KIND, "tailscale"]
-  if (role === "worker") return worker
-  if (role === "orchestrator") return ["claude", "tailscale"]
-  return [...new Set([runtime ?? DEFAULT_RUNTIME_KIND, "claude", "tailscale"])]
+  const effectiveRuntime = runtime ?? DEFAULT_RUNTIME_KIND
+  if (role === "worker") return [effectiveRuntime, "tailscale"]
+  if (role === "orchestrator") return [ORCHESTRATOR_CLI_PREREQ, "tailscale"]
+  if (effectiveRuntime === "claude") return ["claude", "tailscale"]
+  return [effectiveRuntime, ORCHESTRATOR_CLI_PREREQ, "tailscale"]
 }
 
 /**

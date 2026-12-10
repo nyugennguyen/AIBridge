@@ -89,6 +89,8 @@ describe("antigravity plugin static contract", () => {
     expect(plugin.name).toBe("aibridge")
     expect(plugin.version).toBe(pkg.version)
     expect(plugin.version).toBe(CLI_VERSION)
+    expect(plugin.logo).toBe("assets/logo.svg")
+    expect(read("plugins/antigravity/aibridge/assets/logo.svg")).toContain("<svg")
     expect(typeof plugin.description).toBe("string")
     expect(Array.isArray(plugin.suggestedPrompts)).toBe(true)
     expect(plugin.suggestedPrompts.length).toBeGreaterThanOrEqual(1)

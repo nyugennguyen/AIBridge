@@ -10,6 +10,7 @@ RUNTIME="auto"
 INGRESS="default"
 PROFILE=""
 WITH_PLUGIN=-1 # -1 = decide by role, 0 = off, 1 = on
+WITH_ANTIGRAVITY_PLUGIN=-1 # -1 = decide by role, 0 = off, 1 = on
 OS=""
 ARCH="$(uname -m)"
 MISSING_SUMMARY=()
@@ -27,8 +28,10 @@ Options:
   --role ROLE            worker (default) | orchestrator | both
   --runtime RT           opencode | claude | auto (default: whichever is on PATH, opencode first)
   --profile NAME         profile name used in the printed next steps
-  --with-claude-plugin   install the Claude Code plugin after installing aibr
+  --with-claude-plugin        install the Claude Code plugin after installing aibr
   --without-claude-plugin
+  --with-antigravity-plugin   install the Antigravity plugin after installing aibr
+  --without-antigravity-plugin
   --ingress router       also look for aibr-router and provision its admission store
   --with-units           install router and worker supervision units (systemd/launchd).
                          Requires root and a repository checkout; off by default.
@@ -53,6 +56,8 @@ parse_args() {
       --without-units) WITH_UNITS=0 ;;
       --with-claude-plugin) WITH_PLUGIN=1 ;;
       --without-claude-plugin) WITH_PLUGIN=0 ;;
+      --with-antigravity-plugin) WITH_ANTIGRAVITY_PLUGIN=1 ;;
+      --without-antigravity-plugin) WITH_ANTIGRAVITY_PLUGIN=0 ;;
       --role) shift; ROLE="${1:-}" ;;
       --role=*) ROLE="${1#--role=}" ;;
       --runtime) shift; RUNTIME="${1:-}" ;;
@@ -160,15 +165,24 @@ worker_runtime_tool() {
   esac
 }
 
+# Orchestrator CLI binary: claude if present, else agy if present, else claude
+# so the missing-tool summary still names an installable client.
+orchestrator_tool() {
+  if has_cmd claude; then echo claude
+  elif has_cmd agy; then echo agy
+  else echo claude; fi
+}
+
 # Tools required for the selected role (space separated).
 required_tools() {
-  local rt
+  local rt orch
   rt="$(worker_runtime_tool)"
   case "$ROLE" in
     worker) echo "tailscale $rt" ;;
-    orchestrator) echo "tailscale claude" ;;
+    orchestrator) echo "tailscale $(orchestrator_tool)" ;;
     both)
-      if [ "$rt" = "claude" ]; then echo "tailscale claude"; else echo "tailscale $rt claude"; fi
+      orch="$(orchestrator_tool)"
+      if [ "$rt" = "$orch" ]; then echo "tailscale $rt"; else echo "tailscale $rt $orch"; fi
       ;;
   esac
 }
@@ -184,7 +198,7 @@ note_optional_tmux() {
   echo "note: tmux not found (optional, only for 'aibr start --foreground'); install with: ${cmd:-your package manager}"
 }
 
-is_runtime_tool() { [ "$1" = "opencode" ] || [ "$1" = "claude" ]; }
+is_runtime_tool() { [ "$1" = "opencode" ] || [ "$1" = "claude" ] || [ "$1" = "agy" ]; }
 
 check_prereqs() {
   local tool cmd
@@ -206,6 +220,7 @@ runtime_hint() {
   case "$1" in
     opencode) echo "bun install -g opencode-ai   (https://opencode.ai)" ;;
     claude) echo "curl -fsSL https://claude.ai/install.sh | bash   or   npm install -g @anthropic-ai/claude-code" ;;
+    agy) echo "install Antigravity CLI (agy)" ;;
     *) echo "" ;;
   esac
 }
@@ -349,6 +364,34 @@ maybe_install_claude_plugin() {
     *)
       if [ "$ROLE" != "worker" ] && has_cmd claude && confirm "Install the AIBridge Claude Code plugin?"; then
         install_claude_plugin
+      fi
+      ;;
+  esac
+}
+
+# --- Antigravity plugin ---
+install_antigravity_plugin() {
+  if ! has_cmd agy; then
+    echo "⚠ agy is not installed; skipping the Antigravity plugin."
+    MISSING_SUMMARY+=("Antigravity plugin not installed (agy missing): $(runtime_hint agy)")
+    return 0
+  fi
+  if has_cmd aibr && aibr plugin --help >/dev/null 2>&1; then
+    aibr plugin install antigravity
+  else
+    echo "plugin installer not available in this aibr version"
+    echo "  Manual steps (from an AIBridge checkout that contains the plugin):"
+    echo "    cp -r plugins/antigravity/aibridge ~/.gemini/config/plugins/aibridge"
+  fi
+}
+
+maybe_install_antigravity_plugin() {
+  case "$WITH_ANTIGRAVITY_PLUGIN" in
+    1) install_antigravity_plugin ;;
+    0) return 0 ;;
+    *)
+      if [ "$ROLE" != "worker" ] && has_cmd agy && confirm "Install the AIBridge Antigravity plugin?"; then
+        install_antigravity_plugin
       fi
       ;;
   esac
@@ -507,13 +550,13 @@ print_next_steps() {
     orchestrator)
       echo "  aibr init --profile $p --role orchestrator   # at most 4 questions; paste the worker's pairing code"
       echo "  aibr doctor --profile $p                     # checks everything and pings your workers"
-      echo "  Then use the AIBridge Claude Code plugin from Claude Code (install it with --with-claude-plugin)."
+      echo "  Then use the AIBridge Claude Code plugin (--with-claude-plugin) or Antigravity plugin (--with-antigravity-plugin)."
       ;;
     *)
       echo "  aibr init --profile $p --role $ROLE   # at most 4 questions; starts the bridge and prints a pairing code"
       echo "  aibr doctor --profile $p              # checks everything end to end, with a fix for each problem"
       echo "  (full wizard: aibr setup --profile $p --advanced)"
-      if [ "$ROLE" = "both" ]; then echo "  Also use the AIBridge Claude Code plugin from Claude Code."; fi
+      if [ "$ROLE" = "both" ]; then echo "  Also use the AIBridge Claude Code or Antigravity plugin from your orchestrator."; fi
       ;;
   esac
   echo ""
@@ -550,6 +593,7 @@ main() {
   verify_tailscale
   install_aibridge
   maybe_install_claude_plugin
+  maybe_install_antigravity_plugin
   install_supervision_units
   print_summary
   print_next_steps

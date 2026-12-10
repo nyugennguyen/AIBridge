@@ -14,5 +14,6 @@
 
 ## Runbooks kept here
 
-- [`claude-dev-staging.md`](claude-dev-staging.md) — operator runbook for a Claude Code orchestrator (dev) dispatching to a Claude Code worker (staging): install, pairing, signed requests, operator approval, kill switch, audit, rotation, capability profiles, troubleshooting.
+- [`claude-dev-staging.md`](claude-dev-staging.md) — operator runbook for a Claude Code (or Antigravity) orchestrator (dev) dispatching to a Claude Code worker (staging): install, pairing, signed requests, operator approval, kill switch, audit, rotation, capability profiles, troubleshooting.
+- [`Docs/guides/antigravity-orchestrator.md`](../guides/antigravity-orchestrator.md) — installing and using the native Antigravity plugin (`aibr plugin install antigravity`).
 - [`tailscale-policy.example.hujson`](tailscale-policy.example.hujson) — Tailscale policy example for the `tag:aibr-dev` / `tag:aibr-staging` setup.

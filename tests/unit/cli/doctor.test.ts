@@ -101,6 +101,7 @@ describe("fixForVerifyCheck", () => {
     expect(fixForVerifyCheck(fail("prereq-tmux"), "dev", "darwin", ENV)).toBe("brew install tmux")
     expect(fixForVerifyCheck(fail("prereq-tmux"), "dev", "linux", ENV)).toBe("sudo apt-get install -y tmux")
     expect(fixForVerifyCheck(fail("prereq-claude"), "dev", "linux", ENV)).toBe("npm install -g @anthropic-ai/claude-code")
+    expect(fixForVerifyCheck(fail("prereq-claude|agy"), "dev", "linux", ENV)).toContain("Antigravity")
     expect(fixForVerifyCheck(fail("prereq-weird", "Install with: foo bar"), "dev", "linux", ENV)).toBe("foo bar")
     expect(fixForVerifyCheck(fail("runtime-bun"), "dev", "linux", ENV)).toContain("bun.sh/install")
   })

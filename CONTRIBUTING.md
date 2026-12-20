@@ -141,6 +141,7 @@ Before opening a pull request:
 
 - [ ] Code follows project standards (TypeScript ESM with `.js` import extensions, no semicolons, Zod-first config).
 - [ ] Relevant documentation updated in the same pull request.
+- [ ] If preparing a release, updated `README.md` and relevant runbooks under `Docs/runbooks/`.
 - [ ] No secrets, real tokens, or private paths committed.
 - [ ] If CLI flags or commands changed, regenerated `Docs/reference/cli-reference.md`.
 - [ ] If agent skills changed in `.opencode/skills/`, synced mirrors via `bun scripts/docs/sync-skills.ts`.

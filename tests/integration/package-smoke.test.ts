@@ -164,6 +164,7 @@ describe("package smoke — pack manifest", () => {
     }
     expect(files).toContain("plugins/antigravity/aibridge/plugin.json")
     expect(files).toContain("plugins/antigravity/aibridge/mcp_config.json")
+    expect(files).toContain("plugins/antigravity/aibridge/assets/logo.svg")
   })
 
   it("includes prebuilt binaries in bin/ in the pack tarball", async () => {

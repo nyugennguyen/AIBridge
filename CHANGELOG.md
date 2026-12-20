@@ -1,6 +1,17 @@
 # Changelog
 
-## [Unreleased]
+## [3.2.4] - 2026-12-20
+
+Accepts Antigravity (`agy`) alongside Claude Code in orchestrator preflight checks, adds installer parity (`--with-antigravity-plugin`) and the bundled Antigravity plugin logo, and aligns docs and CLI orchestrator messaging. No config, wire format or contract changes.
+
+### Added
+- **Antigravity installer, init, and branded logo.** Added `--with-antigravity-plugin` / `--without-antigravity-plugin` to `scripts/install.sh`, added `aibr plugin install antigravity` to `aibr init` orchestrator next steps, bundled `plugins/antigravity/aibridge/assets/logo.svg`, and updated runbooks (`Docs/runbooks/claude-dev-staging.md`, `Docs/runbooks/README.md`).
+
+### Changed
+- **Docs and CLI orchestrator messaging.** Updated `README.md`, `Docs/getting-started.md`, `Docs/guides/antigravity-orchestrator.md`, and orchestrator messages in `aibr start` (`src/cli/service.ts`) and `aibr setup` (`src/cli/setup-wizard.ts`) to cover Antigravity (`agy`) and `--with-antigravity-plugin` alongside Claude Code.
+
+### Fixed
+- **Antigravity-only orchestrator prerequisite checks.** `aibr verify`, `aibr doctor`, `aibr setup`, and `scripts/install.sh` now accept either `claude` or `agy` (`claude|agy`) on `orchestrator` and `both` nodes instead of failing when `claude` is absent.
 
 ## [3.2.3] - 2026-12-10
 

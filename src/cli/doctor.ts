@@ -76,12 +76,16 @@ const PREREQ_FIX: Readonly<Record<string, Readonly<Record<string, string>>>> = {
     tmux: "brew install tmux",
     tailscale: "brew install --cask tailscale   # then open Tailscale and sign in",
     claude: "npm install -g @anthropic-ai/claude-code",
+    agy: "install Antigravity CLI (agy)",
+    "claude|agy": "npm install -g @anthropic-ai/claude-code   # or install Antigravity CLI (agy)",
     opencode: "curl -fsSL https://opencode.ai/install | bash",
   },
   linux: {
     tmux: "sudo apt-get install -y tmux",
     tailscale: "curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up",
     claude: "npm install -g @anthropic-ai/claude-code",
+    agy: "install Antigravity CLI (agy)",
+    "claude|agy": "npm install -g @anthropic-ai/claude-code   # or install Antigravity CLI (agy)",
     opencode: "curl -fsSL https://opencode.ai/install | bash",
   },
 }

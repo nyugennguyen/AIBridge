@@ -143,9 +143,11 @@ aibr doctor --profile dev
 aibr ping staging --profile dev
 ```
 
-`aibr verify` for an orchestrator checks `claude` and `tailscale` only (it does not look for `tmux`). `aibr ping <peer>` takes an `agents[]` id, signs a no-op job to the worker and waits for the result, which proves the path a real job takes.
+`aibr verify` for an orchestrator checks `claude` or `agy` and `tailscale` only (it does not look for `tmux`). `aibr ping <peer>` takes an `agents[]` id, signs a no-op job to the worker and waits for the result, which proves the path a real job takes.
 
 `aibr plugin install claude` defaults to `--scope user`. Exit code `2` means `claude` is not on `PATH`; `3` means Claude Code is too old for `claude plugin` and the manual steps are printed instead. Start a new Claude Code session: its first lines are a peer and job summary from the plugin's SessionStart hook. Usage: [Claude Code as orchestrator](../guides/claude-code-orchestrator.md).
+
+> **Using Antigravity instead of Claude Code:** On a dev machine running Antigravity (`agy`), pass `--with-antigravity-plugin` to `install.sh`, or after `aibr init` run `aibr plugin install antigravity` and `aibr plugin status antigravity`, then start a new Antigravity session. See [Antigravity as orchestrator](../guides/antigravity-orchestrator.md).
 
 ## Pair nodes
 

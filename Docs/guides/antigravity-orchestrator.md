@@ -1,7 +1,7 @@
 # Antigravity as Orchestrator
 
 > **Status:** Current  
-> **Applies to:** AIBridge 3.2.3  
+> **Applies to:** AIBridge 3.2.3+  
 > **Owner:** Maintainers  
 
 The AIBridge Antigravity plugin lets an Antigravity session (CLI, IDE, or Antigravity 2.0) on your workstation hand work (integration tests, bug reproduction, log reading, fixes on a branch) to remote AIBridge worker nodes, then read the results and continue locally. The plugin bundles an MCP server config (`mcp_config.json`), the `aibridge-dispatch` skill, safety rules (`rules/AGENTS.md`), and a `SessionStart` summary hook.
@@ -16,6 +16,8 @@ aibr plugin status antigravity
 ```
 
 `aibr plugin install antigravity` checks `agy --version`, verifies `agy plugin help`, and installs the native plugin bundled inside the npm package (`plugins/antigravity/aibridge`) into user scope (`~/.gemini/config/plugins/aibridge`). It is idempotent (if already installed, it refreshes the plugin) and never edits `~/.gemini*` files directly. `aibr plugin uninstall antigravity` removes it.
+
+The automated installer also supports `install.sh --role orchestrator --with-antigravity-plugin` (and `--without-antigravity-plugin`), and prompts automatically on `orchestrator` and `both` nodes when `agy` is on `PATH`.
 
 Exit codes: `2` means `agy` is not installed; `3` means Antigravity CLI is too old for `agy plugin` and manual copy instructions are printed instead.
 

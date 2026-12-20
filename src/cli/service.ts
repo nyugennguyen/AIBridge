@@ -170,8 +170,8 @@ export async function runStartService(profile: string, deps: ServiceCommandDeps,
   }
   if (info.role === "orchestrator") {
     write(
-      `Nothing to start: profile "${profile}" is an orchestrator. It runs no bridge; Claude Code dispatches ` +
-        `from here through the AIBridge plugin (aibr plugin install claude).\n`,
+      `Nothing to start: profile "${profile}" is an orchestrator. It runs no bridge; Claude Code or Antigravity dispatches ` +
+        `from here through the AIBridge plugin (aibr plugin install claude | aibr plugin install antigravity).\n`,
     )
     return 0
   }

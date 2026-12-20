@@ -13,8 +13,8 @@ describe("node role", () => {
   it("prereqsFor maps each role and runtime to its binaries", () => {
     expect(prereqsFor("worker", "opencode")).toEqual(["opencode", "tailscale"])
     expect(prereqsFor("worker", "claude")).toEqual(["claude", "tailscale"])
-    expect(prereqsFor("orchestrator", null)).toEqual(["claude", "tailscale"])
-    expect(prereqsFor("both", "opencode")).toEqual(["opencode", "claude", "tailscale"])
+    expect(prereqsFor("orchestrator", null)).toEqual(["claude|agy", "tailscale"])
+    expect(prereqsFor("both", "opencode")).toEqual(["opencode", "claude|agy", "tailscale"])
     expect(prereqsFor("both", "claude")).toEqual(["claude", "tailscale"])
   })
 
@@ -88,6 +88,37 @@ describe("role-aware preflight", () => {
     expect(result.checks.map((c) => c.name)).toEqual(["claude", "tailscale"])
     expect(calls).not.toContain("which opencode")
     expect(calls).not.toContain("which tmux")
+  })
+
+  it("does not block an Antigravity-only orchestrator on claude, opencode or tmux", async () => {
+    const calls: string[] = []
+    const result = await planPreflight({
+      platformInspector: inspector,
+      processRunner: runner(["agy", "tailscale"], calls),
+      prereqs: prereqsFor("orchestrator", null),
+    })
+
+    expect(result.ok).toBe(true)
+    expect(result.checks.map((c) => c.name)).toEqual(["agy", "tailscale"])
+    expect(calls).not.toContain("which opencode")
+    expect(calls).not.toContain("which tmux")
+  })
+
+  it("reports claude|agy missing when neither Claude nor Antigravity is installed on an orchestrator", async () => {
+    const calls: string[] = []
+    const result = await runPreflight({
+      platformInspector: inspector,
+      processRunner: runner(["tailscale"], calls),
+      prereqs: prereqsFor("orchestrator", null),
+    })
+
+    expect(result.ok).toBe(false)
+    expect(result.checks.find((c) => c.name === "claude|agy")).toEqual({
+      name: "claude|agy",
+      status: "missing",
+      installCmd: null,
+      error: null,
+    })
   })
 
   it("reports a missing claude for a Claude worker without offering an install command", async () => {

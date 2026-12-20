@@ -81,9 +81,10 @@ describe("install.sh — role and runtime prereqs", () => {
     )
   })
 
-  it("orchestrator needs tailscale and claude only (no opencode, no tmux)", () => {
-    const out = sourced(`${stub([])}ROLE=orchestrator; required_tools`).stdout.trim()
-    expect(out).toBe("tailscale claude")
+  it("orchestrator accepts agy when claude is absent, else defaults to claude", () => {
+    expect(sourced(`${stub([])}ROLE=orchestrator; required_tools`).stdout.trim()).toBe("tailscale claude")
+    expect(sourced(`${stub(["agy"])}ROLE=orchestrator; required_tools`).stdout.trim()).toBe("tailscale agy")
+    expect(sourced(`${stub(["opencode", "agy"])}ROLE=both; required_tools`).stdout.trim()).toBe("tailscale opencode agy")
   })
 
   it("both needs the worker runtime and claude, not tmux", () => {
@@ -177,10 +178,25 @@ describe("install.sh — next steps and PATH", () => {
     expect(r.stdout).toContain("aibr setup --profile dev --advanced")
     expect(r.stdout).not.toContain("tmux")
   })
-  it("orchestrator next steps mention init and the Claude Code plugin, not start", () => {
+  it("supports --with-antigravity-plugin and --without-antigravity-plugin", () => {
+    const on = sourced(
+      `has_cmd() { return 0; }; aibr() { echo "RAN:aibr $*"; }; YES=1; WITH_ANTIGRAVITY_PLUGIN=1; maybe_install_antigravity_plugin`,
+    )
+    expect(on.status).toBe(0)
+    expect(on.stdout).toContain("RAN:aibr plugin install antigravity")
+
+    const off = sourced(
+      `has_cmd() { return 0; }; aibr() { echo "RAN:aibr $*"; }; YES=1; WITH_ANTIGRAVITY_PLUGIN=0; maybe_install_antigravity_plugin`,
+    )
+    expect(off.status).toBe(0)
+    expect(off.stdout).not.toContain("RAN:aibr")
+  })
+
+  it("orchestrator next steps mention init and both Claude Code and Antigravity plugins, not start", () => {
     const r = sourced(`ROLE=orchestrator; print_next_steps`)
     expect(r.stdout).toContain("aibr init --profile <name> --role orchestrator")
     expect(r.stdout).toContain("Claude Code plugin")
+    expect(r.stdout).toContain("Antigravity plugin")
     expect(r.stdout).not.toContain("aibr start")
   })
 

@@ -186,10 +186,11 @@ export async function runVerify(profileName: string, deps?: VerifyDeps): Promise
         message: `Dependency ${check.name}: installed`,
       })
     } else {
+      const label = check.name.includes("|") ? check.name.split("|").join(" or ") : check.name
       checks.push({
         name: `prereq-${check.name}`,
         status: "fail",
-        message: `Dependency ${check.name}: missing`,
+        message: `Dependency ${label}: missing`,
         detail: check.installCmd ? `Install with: ${check.installCmd.join(" ")}` : undefined,
       })
     }

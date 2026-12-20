@@ -39,7 +39,7 @@ For non-interactive or CI environments, pass `--yes`:
 curl -fsSL https://raw.githubusercontent.com/nyugennguyen/AIBridge/main/scripts/install.sh | bash -s -- --yes
 ```
 
-Prompts are read from `/dev/tty`, so piping works; with no terminal, use `--yes`. Choose the machine's role with `--role worker|orchestrator|both` (default `worker`) and the agent runtime with `--runtime opencode|claude|auto`. A worker needs Tailscale and OpenCode or Claude Code (tmux is optional, only for `aibr start --foreground`); an orchestrator needs Tailscale and Claude Code only. Add `--with-claude-plugin` to install the Claude Code plugin when your `aibr` version provides the plugin installer.
+Prompts are read from `/dev/tty`, so piping works; with no terminal, use `--yes`. Choose the machine's role with `--role worker|orchestrator|both` (default `worker`) and the agent runtime with `--runtime opencode|claude|auto`. A worker needs Tailscale and OpenCode or Claude Code (tmux is optional, only for `aibr start --foreground`); an orchestrator needs Tailscale and Claude Code or Antigravity (`agy`). Add `--with-claude-plugin` or `--with-antigravity-plugin` to install the matching plugin when your `aibr` version provides the plugin installer.
 
 The installer verifies prerequisites for the chosen role, offers to install Tailscale (via its official installer, after confirmation; then run `sudo tailscale up`), installs the `@nyugennguyen/aibridge` package via Bun, offers to add Bun's global bin directory to your shell rc if `aibr` is not on `$PATH`, and ends with a summary of anything still missing. OpenCode and Claude Code are never installed automatically; the installer prints their install commands. Router and ingress-store provisioning only happens with `--ingress router`, and `--with-units` requires running the script from a repository checkout.
 
@@ -73,7 +73,7 @@ AIBridge profiles encapsulate network configuration, security credentials, and p
 aibr init
 ```
 
-1. **Role:** `worker` (runs jobs on this machine), `orchestrator` (Claude Code dispatches work from this machine), or `both`.
+1. **Role:** `worker` (runs jobs on this machine), `orchestrator` (Claude Code or Antigravity dispatches work from this machine), or `both`.
 2. **Runtime** (workers): `opencode` or `claude`, detected on `PATH`; asked only when both or neither are installed.
 3. **Project directory** (workers): defaults to the git root of the current directory. `$HOME`, `/`, and any parent of `$HOME` are refused.
 4. **Network:** press Enter to create a new network (this machine prints a one-time pairing code), or paste a code another machine printed to join its network. An orchestrator is asked only for the code.
@@ -95,11 +95,11 @@ For a typical two-machine setup, run `aibr init` on the worker first and paste t
 
 `aibr setup` is a sequence of line prompts in your terminal (there is no full-screen or mouse-driven stepper). Press Enter to accept the default shown in `[brackets]`.
 
-1. **Node role:** `worker` (runs jobs on this machine; the default), `orchestrator` (Claude Code dispatches work from this machine), or `both`. For a worker, the runtime — `opencode` or `claude` — is detected on `PATH` and only asked when both or neither are installed.
+1. **Node role:** `worker` (runs jobs on this machine; the default), `orchestrator` (Claude Code or Antigravity dispatches work from this machine), or `both`. For a worker, the runtime — `opencode` or `claude` — is detected on `PATH` and only asked when both or neither are installed.
 2. **Preflight:** checks only what the role needs and offers to install what it can (with confirmation):
    - worker + opencode: `opencode`, `tailscale`
    - worker + claude: `claude`, `tailscale`
-   - orchestrator: `claude`, `tailscale`
+   - orchestrator: `claude` or `agy`, `tailscale`
 
    `tmux` is not required; `aibr verify` and `aibr doctor` report it as an optional warning, and only `aibr start --foreground` needs it.
 
@@ -114,7 +114,7 @@ Options:
 - `--config <path>` writes the config somewhere other than the standard path (the path is not asked otherwise).
 - `--advanced` also asks for the bridge port (default `8787`) and the OpenCode port (default `4096`).
 
-At the end, setup prints the next commands for your role (worker: `aibr start`, `aibr enroll issue`, `aibr doctor`; orchestrator: `aibr enroll join <code>`, `aibr doctor`, `aibr plugin install claude`).
+At the end, setup prints the next commands for your role (worker: `aibr start`, `aibr enroll issue`, `aibr doctor`; orchestrator: `aibr enroll join <code>`, `aibr doctor`, `aibr plugin install claude`, `aibr plugin install antigravity`).
 
 ### Re-running Setup (Updating a Profile)
 
@@ -191,7 +191,7 @@ aibr send test-vps "Run the full test suite and report any failures." --capabili
 
 `aibr send` fills in `job_id`, `source_agent_id`, `target_agent_id`, `callback_url` and the request signature, then waits for the result and prints the summary and findings. `--capability` defaults to the peer's read-only `investigate`; `--project` takes a directory the peer allowlists (or its project id) and defaults to the peer's only project, or the one named like your current git repository. `--no-wait` returns after the job is accepted. A job held for operator approval on the worker is reported with the `aibr approve` command to run there.
 
-From Claude Code, the AIBridge plugin dispatches the same way: `aibr plugin install claude` ([Claude Code orchestrator guide](guides/claude-code-orchestrator.md)).
+From Claude Code or Antigravity, the AIBridge plugin dispatches the same way: `aibr plugin install claude` ([Claude Code orchestrator guide](guides/claude-code-orchestrator.md)) or `aibr plugin install antigravity` ([Antigravity orchestrator guide](guides/antigravity-orchestrator.md)).
 
 ---
 

@@ -828,7 +828,7 @@ export interface WizardState {
 async function promptNodeRole(io: WizardIo, defaultRole: NodeRole): Promise<NodeRole> {
   for (;;) {
     const raw = await io.prompter.promptInput(
-      `Node role — worker (runs jobs here), orchestrator (Claude Code dispatches work from here), ` +
+      `Node role — worker (runs jobs here), orchestrator (Claude Code or Antigravity dispatches work from here), ` +
         `or both [${defaultRole}]:`,
     )
     if (raw.trim() === "") return defaultRole

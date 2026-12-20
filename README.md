@@ -20,6 +20,8 @@
 
 A typical setup: **Claude Code or Antigravity on your laptop is the orchestrator**. Through the AIBridge plugin it hands work (integration tests, bug reproduction, log reading, a fix on a branch) to worker nodes such as a staging VPS, then reads the findings and continues locally. Each worker runs the job with Claude Code or OpenCode, inside a capability profile it controls, pinned to an exact commit.
 
+**New in 3.2.4:** Antigravity-only orchestrator preflight checks (`claude|agy`), installer flags (`--with-antigravity-plugin` / `--without-antigravity-plugin`), bundled Antigravity plugin logo, and updated onboarding docs. See the [CHANGELOG](CHANGELOG.md#324---2026-12-20).
+
 **New in 3.2.3:** native **Antigravity** Plugin & MCP Orchestrator support (`aibr plugin install antigravity`, `aibr mcp summary --format antigravity`, [Antigravity as Orchestrator](Docs/guides/antigravity-orchestrator.md)). See the [CHANGELOG](CHANGELOG.md#323---2026-12-10).
 
 **New in 3.2.0:** a job API and CLI (`aibr jobs`, `aibr job`, `aibr cancel`, `aibr attach`), job reconcile and orphan-process cleanup after a restart, security hardening (plan self-approval, `GET /jobs/:id`, job ids, wider secret redaction), and about 45k lines of unwired code removed. Read **Removed** and **Upgrade notes** in the [CHANGELOG](CHANGELOG.md#320---2026-11-26) before upgrading.
@@ -129,7 +131,7 @@ curl -fsSL https://raw.githubusercontent.com/nyugennguyen/AIBridge/main/scripts/
 curl -fsSL https://raw.githubusercontent.com/nyugennguyen/AIBridge/main/scripts/install.sh | bash -s -- --role orchestrator
 ```
 
-Prompts are read from your terminal (`/dev/tty`), so the one-liner works when piped; without a terminal, pass `--yes`. Flags: `--role worker|orchestrator|both`, `--runtime opencode|claude|auto`, `--with-claude-plugin`, `--ingress router`, `--with-units` (needs a repository checkout). The installer offers to install Tailscale, never installs OpenCode or Claude Code (it prints the install command), and only prints a note (no prompt) when tmux is absent on a worker, and offers to add Bun's bin directory to your shell `PATH`.
+Prompts are read from your terminal (`/dev/tty`), so the one-liner works when piped; without a terminal, pass `--yes`. Flags: `--role worker|orchestrator|both`, `--runtime opencode|claude|auto`, `--with-claude-plugin`, `--with-antigravity-plugin`, `--ingress router`, `--with-units` (needs a repository checkout). The installer offers to install Tailscale, never installs OpenCode or Claude Code (it prints the install command), and only prints a note (no prompt) when tmux is absent on a worker, and offers to add Bun's bin directory to your shell `PATH`.
 
 Manual fallback via Bun:
 
@@ -208,7 +210,7 @@ aibr send staging-vps "Run the tests and report failures." --capability run-test
 
 ```bash
 aibr plugin install claude        # or: install.sh --role orchestrator --with-claude-plugin
-aibr plugin install antigravity   # native Antigravity plugin (agy CLI / IDE / Antigravity 2.0)
+aibr plugin install antigravity   # or: install.sh --role orchestrator --with-antigravity-plugin
 aibr plugin status claude
 aibr plugin status antigravity
 ```

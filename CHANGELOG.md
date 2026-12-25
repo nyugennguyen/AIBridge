@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **`accept_jobs` config field (`3.3-E1-T1`).** Added optional `accept_jobs` boolean to `bridgeConfigSchema` and the `resolveAcceptJobs()` helper (`orchestrator` → `false`; `worker`, `both`, or absent → `true`). Profiles with `accept_jobs: false` (or `role: "orchestrator"`) no longer require an `opencode` block and are refused behind `bridge.ingress_mode: "router"`. Contracts (`contracts/v1/`, `router/src/contracts.rs`) regenerated.
+- **Durable dispatch ledger (`3.3-E1-T5`).** Added `FileDispatchLedger` (`src/jobs/dispatch-ledger.ts`) with atomic writes (`0600`, temp+rename), serialized mutations, corrupt-file recovery, secret redaction, idempotent `seq`-ordered event application, `worker_lost` marking, and one-time import from legacy `mcp-jobs.json`.
+- **`displayState(job)` helper (`3.3-E5-T1`).** Added pure `src/jobs/display-state.ts` mapping internal job statuses (and `worker_lost`) to `working`, `needs_input`, `done`, `failed`, `stopped`, and OSC 7501 signals per master plan §3.4.
+- **ADR 0018 & Wave 1 spikes (`3.3-E0-T2`, `3.3-S1`..`3.3-S5`).** Added `Docs/adr/0018-job-events-and-status-push.md` (indexed in `Docs/adr/README.md`), five spike reports under `Docs/spikes/3.3-*.md` (probed against `claude` 2.1.358, `codex-cli` 0.180.0, `opencode` v2.6.1, `agy` 1.6.4), and `tests/contracts/runtime/fixtures/codex-exec-events.ndjson`.
+
+### Changed
+- **Deprecated `role` warning (`3.3-E1-T1`).** `loadConfig()` now emits one deprecation warning per load when `role` is present (pointing to `accept_jobs`), and sets `accept_jobs` on the returned config.
+
+### Removed
+- **Ignored `terminal` config warning (`3.3-E1-T1`).** Dropped the 3.2.0 `TERMINAL_KEY_IGNORED` warning in `src/config/loader.ts` (legacy `terminal` keys still load silently).
+
 ## [3.2.4] - 2026-12-20
 
 Accepts Antigravity (`agy`) alongside Claude Code in orchestrator preflight checks, adds installer parity (`--with-antigravity-plugin`) and the bundled Antigravity plugin logo, and aligns docs and CLI orchestrator messaging. No config, wire format or contract changes.

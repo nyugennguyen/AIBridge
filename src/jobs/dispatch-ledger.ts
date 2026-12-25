@@ -1,0 +1,399 @@
+import { randomUUID } from "node:crypto"
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { z } from "zod"
+import { redactSecretsFromText } from "../runtime/sanitizer.js"
+
+export const dispatchStatusSchema = z.enum([
+  "received",
+  "accepted",
+  "awaiting_approval",
+  "blocked",
+  "session_created",
+  "running",
+  "reporting",
+  "completed",
+  "failed",
+  "timed_out",
+  "callback_failed",
+  "worker_lost",
+  "unknown",
+])
+export type DispatchStatus = z.infer<typeof dispatchStatusSchema>
+
+export const dispatchReportSchema = z.object({
+  status: z.enum(["completed", "failed", "timed_out", "callback_failed"]),
+  summary: z.string(),
+  findings: z.array(
+    z.object({
+      severity: z.enum(["low", "medium", "high", "critical"]),
+      title: z.string(),
+      details: z.string(),
+      reproduction: z.string().optional(),
+    }),
+  ),
+  artifacts: z.array(z.object({ type: z.string(), path: z.string() })),
+  started_at: z.string(),
+  completed_at: z.string(),
+  sha: z.string().optional(),
+})
+export type DispatchReportSummary = z.infer<typeof dispatchReportSchema>
+
+export const dispatchLedgerEntrySchema = z.object({
+  job_id: z.string().min(1),
+  peer: z.string().min(1),
+  project: z.string().min(1).optional(),
+  capability: z.string().min(1).optional(),
+  orchestrator_session_id: z.string().min(1).optional(),
+  last_status: dispatchStatusSchema,
+  last_event_seq: z.number().int().nonnegative(),
+  last_event_at: z.string().optional(),
+  last_report: dispatchReportSchema.optional(),
+  error: z.string().optional(),
+  read: z.boolean(),
+  dispatched_at: z.string(),
+  updated_at: z.string(),
+})
+export type DispatchLedgerEntry = z.infer<typeof dispatchLedgerEntrySchema>
+
+export const dispatchLedgerFileSchema = z.object({
+  version: z.literal(1),
+  imported_legacy: z.boolean().optional(),
+  entries: z.array(dispatchLedgerEntrySchema),
+})
+
+export interface DispatchLedgerFilter {
+  readonly peer?: string
+  readonly unreadOnly?: boolean
+  readonly status?: DispatchStatus
+  readonly orchestratorSessionId?: string
+  readonly limit?: number
+}
+
+export interface RecordDispatchInput {
+  readonly job_id: string
+  readonly peer: string
+  readonly project?: string
+  readonly capability?: string
+  readonly orchestrator_session_id?: string
+  readonly status?: DispatchStatus
+  readonly at?: string
+}
+
+export interface ApplyEventInput {
+  readonly job_id: string
+  readonly seq: number
+  readonly status?: DispatchStatus
+  readonly error?: string
+  readonly occurred_at?: string
+  readonly report?: DispatchReportSummary
+}
+
+export interface ApplyReportInput extends DispatchReportSummary {
+  readonly job_id: string
+  readonly peer: string
+}
+
+export interface DispatchLedger {
+  recordDispatch(input: RecordDispatchInput): Promise<DispatchLedgerEntry>
+  get(jobId: string): Promise<DispatchLedgerEntry | undefined>
+  list(filter?: DispatchLedgerFilter): Promise<DispatchLedgerEntry[]>
+  applyEvent(input: ApplyEventInput): Promise<{ readonly applied: boolean; readonly entry?: DispatchLedgerEntry }>
+  applyReport(input: ApplyReportInput): Promise<DispatchLedgerEntry>
+  markRead(jobId: string): Promise<boolean>
+  markWorkerLost(jobId: string, at?: string): Promise<DispatchLedgerEntry | undefined>
+}
+
+interface LedgerFs {
+  readFile(path: string, encoding: "utf8"): Promise<string>
+  writeFile(path: string, data: string, options: { encoding: "utf8"; mode: number }): Promise<void>
+  rename(oldPath: string, newPath: string): Promise<void>
+  unlink(path: string): Promise<void>
+  mkdir(path: string, options: { recursive: true }): Promise<string | undefined>
+}
+
+export interface FileDispatchLedgerOptions {
+  readonly filePath?: string
+  readonly legacyPath?: string
+  readonly now?: () => string
+  readonly onUnreadable?: (file: string, reason: string) => void
+  readonly fs?: Partial<LedgerFs>
+}
+
+const TERMINAL_STATUSES = new Set<DispatchStatus>(["completed", "failed", "timed_out", "callback_failed", "worker_lost"])
+const ATTENTION_STATUSES = new Set<DispatchStatus>(["awaiting_approval", ...TERMINAL_STATUSES])
+const MAX_SUMMARY_CHARS = 4096
+
+function sanitizeReport(report: DispatchReportSummary): DispatchReportSummary {
+  const summary = redactSecretsFromText(report.summary).slice(0, MAX_SUMMARY_CHARS)
+  return {
+    status: report.status,
+    summary,
+    findings: report.findings.map((f) => ({
+      severity: f.severity,
+      title: redactSecretsFromText(f.title),
+      details: redactSecretsFromText(f.details),
+      ...(f.reproduction !== undefined ? { reproduction: redactSecretsFromText(f.reproduction) } : {}),
+    })),
+    artifacts: report.artifacts.map((a) => ({ type: a.type, path: a.path })),
+    started_at: report.started_at,
+    completed_at: report.completed_at,
+    ...(report.sha !== undefined ? { sha: report.sha } : {}),
+  }
+}
+
+export class FileDispatchLedger implements DispatchLedger {
+  private readonly filePath: string
+  private readonly legacyPath: string
+  private readonly now: () => string
+  private readonly onUnreadable: (file: string, reason: string) => void
+  private readonly fs: LedgerFs
+  private readonly entries = new Map<string, DispatchLedgerEntry>()
+  private importedLegacy = false
+  private loaded = false
+  private loadPromise: Promise<void> | undefined
+  private writeChain: Promise<void> = Promise.resolve()
+
+  constructor(private readonly stateDir: string, options: FileDispatchLedgerOptions = {}) {
+    this.filePath = options.filePath ?? join(stateDir, "dispatch-ledger.json")
+    this.legacyPath = options.legacyPath ?? join(stateDir, "mcp-jobs.json")
+    this.now = options.now ?? (() => new Date().toISOString())
+    this.onUnreadable =
+      options.onUnreadable ??
+      ((file, reason) => {
+        process.stderr.write(`aibridge: ignoring unreadable dispatch ledger ${file} (${reason}); kept as ${file}.unreadable\n`)
+      })
+    this.fs = {
+      readFile: options.fs?.readFile ?? readFile,
+      writeFile: options.fs?.writeFile ?? writeFile,
+      rename: options.fs?.rename ?? rename,
+      unlink: options.fs?.unlink ?? unlink,
+      mkdir: options.fs?.mkdir ?? mkdir,
+    }
+  }
+
+  async importLegacyMcpJobs(): Promise<number> {
+    await this.ensureLoaded()
+    return this.enqueue(() => this.runLegacyImport())
+  }
+
+  async recordDispatch(input: RecordDispatchInput): Promise<DispatchLedgerEntry> {
+    await this.ensureLoaded()
+    return this.enqueue(async () => {
+      const at = input.at ?? this.now()
+      const entry: DispatchLedgerEntry = {
+        job_id: input.job_id,
+        peer: input.peer,
+        ...(input.project !== undefined ? { project: input.project } : {}),
+        ...(input.capability !== undefined ? { capability: input.capability } : {}),
+        ...(input.orchestrator_session_id !== undefined ? { orchestrator_session_id: input.orchestrator_session_id } : {}),
+        last_status: input.status ?? "accepted",
+        last_event_seq: 0,
+        read: false,
+        dispatched_at: at,
+        updated_at: at,
+      }
+      await this.commitWith(entry)
+      return entry
+    })
+  }
+
+  async get(jobId: string): Promise<DispatchLedgerEntry | undefined> {
+    await this.ensureLoaded()
+    return this.entries.get(jobId)
+  }
+
+  async list(filter: DispatchLedgerFilter = {}): Promise<DispatchLedgerEntry[]> {
+    await this.ensureLoaded()
+    let items = [...this.entries.values()]
+    if (filter.peer !== undefined) items = items.filter((e) => e.peer === filter.peer)
+    if (filter.unreadOnly) items = items.filter((e) => !e.read)
+    if (filter.status !== undefined) items = items.filter((e) => e.last_status === filter.status)
+    if (filter.orchestratorSessionId !== undefined) {
+      items = items.filter((e) => e.orchestrator_session_id === filter.orchestratorSessionId)
+    }
+    items.sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+    if (filter.limit !== undefined && filter.limit >= 0) items = items.slice(0, filter.limit)
+    return items
+  }
+
+  async applyEvent(input: ApplyEventInput): Promise<{ readonly applied: boolean; readonly entry?: DispatchLedgerEntry }> {
+    await this.ensureLoaded()
+    return this.enqueue(async () => {
+      const existing = this.entries.get(input.job_id)
+      if (existing === undefined) return { applied: false }
+      if (input.seq > 0 && input.seq <= existing.last_event_seq) {
+        return { applied: false, entry: existing }
+      }
+      const at = input.occurred_at ?? this.now()
+      const nextStatus = input.status ?? existing.last_status
+      const needsAttention = ATTENTION_STATUSES.has(nextStatus)
+      const updated: DispatchLedgerEntry = {
+        ...existing,
+        last_status: nextStatus,
+        last_event_seq: Math.max(existing.last_event_seq, input.seq),
+        last_event_at: at,
+        ...(input.error !== undefined ? { error: redactSecretsFromText(input.error) } : {}),
+        ...(input.report !== undefined ? { last_report: sanitizeReport(input.report) } : {}),
+        read: needsAttention ? false : existing.read,
+        updated_at: at,
+      }
+      await this.commitWith(updated)
+      return { applied: true, entry: updated }
+    })
+  }
+
+  async applyReport(input: ApplyReportInput): Promise<DispatchLedgerEntry> {
+    await this.ensureLoaded()
+    return this.enqueue(async () => {
+      const at = input.completed_at || this.now()
+      const report = sanitizeReport(input)
+      const existing = this.entries.get(input.job_id)
+      const entry: DispatchLedgerEntry = {
+        ...(existing ?? {
+          job_id: input.job_id,
+          peer: input.peer,
+          last_event_seq: 0,
+          dispatched_at: input.started_at || at,
+        }),
+        last_status: report.status,
+        last_report: report,
+        read: false,
+        updated_at: at,
+      }
+      await this.commitWith(entry)
+      return entry
+    })
+  }
+
+  async markRead(jobId: string): Promise<boolean> {
+    await this.ensureLoaded()
+    return this.enqueue(async () => {
+      const existing = this.entries.get(jobId)
+      if (existing === undefined) return false
+      if (existing.read) return true
+      await this.commitWith({ ...existing, read: true })
+      return true
+    })
+  }
+
+  async markWorkerLost(jobId: string, at?: string): Promise<DispatchLedgerEntry | undefined> {
+    await this.ensureLoaded()
+    return this.enqueue(async () => {
+      const existing = this.entries.get(jobId)
+      if (existing === undefined) return undefined
+      if (TERMINAL_STATUSES.has(existing.last_status)) return existing
+      const updated: DispatchLedgerEntry = {
+        ...existing,
+        last_status: "worker_lost",
+        error: "worker lost",
+        read: false,
+        updated_at: at ?? this.now(),
+      }
+      await this.commitWith(updated)
+      return updated
+    })
+  }
+
+  private async ensureLoaded(): Promise<void> {
+    if (this.loaded) return
+    if (this.loadPromise === undefined) {
+      this.loadPromise = this.loadFromDisk()
+    }
+    await this.loadPromise
+  }
+
+  private async loadFromDisk(): Promise<void> {
+    try {
+      const raw = await this.fs.readFile(this.filePath, "utf8")
+      const parsed = dispatchLedgerFileSchema.safeParse(JSON.parse(raw))
+      if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? "invalid ledger schema")
+      this.importedLegacy = parsed.data.imported_legacy === true
+      for (const entry of parsed.data.entries) this.entries.set(entry.job_id, entry)
+    } catch (error) {
+      if (!isEnoent(error)) {
+        const reason = error instanceof Error ? error.message : String(error)
+        this.onUnreadable(this.filePath, reason)
+        await this.fs.rename(this.filePath, `${this.filePath}.unreadable`).catch(() => undefined)
+      }
+    }
+    this.loaded = true
+    if (!this.importedLegacy) {
+      await this.enqueue(() => this.runLegacyImport())
+    }
+  }
+
+  private async runLegacyImport(): Promise<number> {
+    if (this.importedLegacy) return 0
+    let raw: string
+    try {
+      raw = await this.fs.readFile(this.legacyPath, "utf8")
+    } catch (error) {
+      if (isEnoent(error)) return 0
+      this.onUnreadable(this.legacyPath, error instanceof Error ? error.message : String(error))
+      return 0
+    }
+    let added = 0
+    const next = new Map(this.entries)
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item === null || typeof item !== "object") continue
+          const rec = item as { job_id?: unknown; target?: unknown; at?: unknown }
+          if (typeof rec.job_id !== "string" || rec.job_id === "" || typeof rec.target !== "string" || rec.target === "") continue
+          if (next.has(rec.job_id)) continue
+          const at = typeof rec.at === "string" && rec.at !== "" ? rec.at : this.now()
+          next.set(rec.job_id, {
+            job_id: rec.job_id,
+            peer: rec.target,
+            last_status: "unknown",
+            last_event_seq: 0,
+            read: true,
+            dispatched_at: at,
+            updated_at: at,
+          })
+          added += 1
+        }
+      }
+    } catch (error) {
+      this.onUnreadable(this.legacyPath, error instanceof Error ? error.message : String(error))
+    }
+    await this.persist(next, true)
+    this.entries.clear()
+    for (const [k, v] of next) this.entries.set(k, v)
+    this.importedLegacy = true
+    await this.fs.rename(this.legacyPath, `${this.legacyPath}.imported`).catch(() => undefined)
+    return added
+  }
+
+  private async commitWith(entry: DispatchLedgerEntry): Promise<void> {
+    const next = new Map(this.entries)
+    next.set(entry.job_id, entry)
+    await this.persist(next, this.importedLegacy)
+    this.entries.set(entry.job_id, entry)
+  }
+
+  private async persist(entries: ReadonlyMap<string, DispatchLedgerEntry>, importedLegacy: boolean): Promise<void> {
+    await this.fs.mkdir(this.stateDir, { recursive: true })
+    const tmp = join(this.stateDir, `.dispatch-ledger-${process.pid}-${randomUUID()}.tmp`)
+    const payload = JSON.stringify({ version: 1, imported_legacy: importedLegacy, entries: [...entries.values()] }, null, 2)
+    try {
+      await this.fs.writeFile(tmp, `${payload}\n`, { encoding: "utf8", mode: 0o600 })
+      await this.fs.rename(tmp, this.filePath)
+    } catch (error) {
+      await this.fs.unlink(tmp).catch(() => undefined)
+      throw error
+    }
+  }
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.writeChain.then(task, task)
+    this.writeChain = run.then(() => undefined, () => undefined)
+    return run
+  }
+}
+
+function isEnoent(error: unknown): boolean {
+  return error !== null && typeof error === "object" && (error as { code?: unknown }).code === "ENOENT"
+}

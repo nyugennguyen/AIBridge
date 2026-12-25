@@ -1,9 +1,10 @@
 import { readFile } from "node:fs/promises"
-import { bridgeConfigSchema } from "./schemas.js"
+import { bridgeConfigSchema, resolveAcceptJobs } from "./schemas.js"
 import type { BridgeConfig } from "./types.js"
 
-export const TERMINAL_KEY_IGNORED =
-  'warning: "terminal" is no longer a config key and is ignored (removed in 3.2.0); delete it from the profile.\n'
+export function roleKeyDeprecatedWarning(role: string, acceptJobs: boolean): string {
+  return `warning: "role" ("${role}") is deprecated and will be removed in 4.0.0; replace it with "accept_jobs": ${acceptJobs}.\n`
+}
 
 export async function loadConfig(
   path: string,
@@ -13,8 +14,9 @@ export async function loadConfig(
 ): Promise<BridgeConfig> {
   const raw: unknown = JSON.parse(await readFile(path, "utf8"))
   const config = bridgeConfigSchema.parse(raw)
-  // The schema is not strict, so a profile written for 3.1.x keeps loading.
-  // Drop this warning in 3.3.0.
-  if (typeof raw === "object" && raw !== null && "terminal" in raw) warn(TERMINAL_KEY_IGNORED)
-  return config
+  const acceptJobs = resolveAcceptJobs(config)
+  if (typeof raw === "object" && raw !== null && "role" in raw && typeof raw.role === "string") {
+    warn(roleKeyDeprecatedWarning(raw.role, acceptJobs))
+  }
+  return { ...config, accept_jobs: acceptJobs }
 }

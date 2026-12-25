@@ -166,8 +166,22 @@ const opencodeConfigSchema = z.object({
   password_env: z.string().default("OPENCODE_SERVER_PASSWORD"),
 })
 
+/**
+ * Whether a node accepts `/trigger` jobs. Replaces `role` in 3.3.0:
+ * `orchestrator` maps to `false`; `worker`, `both`, or absent map to `true`.
+ */
+export function resolveAcceptJobs(config: {
+  readonly accept_jobs?: boolean
+  readonly role?: z.infer<typeof nodeRoleSchema>
+}): boolean {
+  if (config.accept_jobs !== undefined) return config.accept_jobs
+  if (config.role === "orchestrator") return false
+  return true
+}
+
 export const bridgeConfigSchema = z.object({
   agent_id: z.string().min(1),
+  accept_jobs: z.boolean().optional(),
   role: nodeRoleSchema.default("worker"),
   bridge: z.object({
     host: z.string().min(1),
@@ -211,11 +225,19 @@ export const bridgeConfigSchema = z.object({
     require_approval_for: z.array(z.string().min(1)),
   }),
 }).superRefine((config, ctx) => {
-  if (config.runtime.kind === "opencode" && config.opencode === undefined) {
+  const acceptsJobs = resolveAcceptJobs(config)
+  if (acceptsJobs && config.runtime.kind === "opencode" && config.opencode === undefined) {
     ctx.addIssue({
       code: "custom",
       path: ["opencode"],
       message: 'The "opencode" block is required when runtime.kind is "opencode" (the default). Add it, or set runtime.kind to "claude".',
+    })
+  }
+  if (!acceptsJobs && config.bridge.ingress_mode === "router") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["bridge", "ingress_mode"],
+      message: 'accept_jobs: false is only supported with bridge.ingress_mode "engine".',
     })
   }
   if (config.runtime.kind === "claude" && config.bridge.ingress_mode === "router") {

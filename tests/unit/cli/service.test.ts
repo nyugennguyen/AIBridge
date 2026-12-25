@@ -18,6 +18,7 @@ import type { ProbeResult, ProcessResult, ProcessRunner } from "../../../src/hos
 const INFO: ProfileRunInfo = {
   profile: "dev",
   role: "worker",
+  acceptJobs: true,
   runtimeKind: "claude",
   ingressMode: "engine",
   bridgeHost: "100.64.0.1",
@@ -71,10 +72,10 @@ describe("decideStatus", () => {
     expect(tmux.hint).toContain("tmux session")
   })
 
-  it("an orchestrator has no bridge", () => {
-    const status = decideStatus(facts({ info: { ...INFO, role: "orchestrator" }, health: DOWN }))
-    expect(status.kind).toBe("no_bridge")
-    expect(status.hint).toContain("aibr doctor --profile dev")
+  it("checks bridge status even for a legacy orchestrator profile", () => {
+    const status = decideStatus(facts({ info: { ...INFO, role: "orchestrator", acceptJobs: false }, health: DOWN }))
+    expect(status.kind).toBe("not_running")
+    expect(status.hint).toContain("aibr start --profile dev")
   })
 
   it("warns when both the service and tmux run the profile", () => {
@@ -128,6 +129,7 @@ describe("loadProfileRunInfo", () => {
     expect(info).toEqual({
       profile: "dev",
       role: "both",
+      acceptJobs: true,
       runtimeKind: "opencode",
       ingressMode: "router",
       bridgeHost: "100.64.0.9",
@@ -231,12 +233,12 @@ async function start(d: ServiceCommandDeps) {
 }
 
 describe("runStartService", () => {
-  it("starts nothing for an orchestrator", async () => {
-    const d = startDeps({ info: { ...INFO, role: "orchestrator" } })
+  it("starts a bridge service without opencode for an accept_jobs: false (or legacy orchestrator) profile", async () => {
+    const d = startDeps({ info: { ...INFO, role: "orchestrator", acceptJobs: false, runtimeKind: "opencode" } })
     const { code, text } = await start(d)
     expect(code).toBe(0)
-    expect(text).toContain("Nothing to start")
-    expect(d.probes).toEqual([])
+    expect(text).toContain("Started the launchd service")
+    expect(d.probes.length).toBeGreaterThan(0)
   })
 
   it("refuses while the tmux session runs the profile", async () => {

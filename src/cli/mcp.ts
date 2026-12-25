@@ -85,19 +85,31 @@ export async function runMcpSummary(argv: readonly string[], deps: McpCliDeps = 
       `AIBridge (${profile.name}): ` +
         reach.map(({ peer, up }) => `${peer.id} ${up ? "up" : "unreachable"} [${peer.capabilities.join(", ")}]`).join("; "),
     ]
-    const ledger = (await tools.readLedger(profile)).slice(-5)
-    const statuses = await Promise.all(ledger.map((entry) => tools.fetchJobStatus(profile, entry)))
-    const running = ledger.flatMap((entry, i) => {
-      const status = statuses[i]
-      return status !== null && status !== undefined && !TERMINAL_STATUSES.has(status) ? [`${entry.job_id.slice(0, 8)}@${entry.target}:${status}`] : []
-    })
+    const ledger = (await tools.readDispatchLedger(profile)).slice(0, 10)
+    const resolved = await Promise.all(
+      ledger.map(async (entry) => {
+        if (entry.last_status !== "unknown") return { entry, status: entry.last_status as string }
+        const fetched = await tools.fetchJobStatus(profile, { job_id: entry.job_id, target: entry.peer, at: entry.dispatched_at })
+        return { entry, status: fetched ?? "unknown" }
+      }),
+    )
+    const unreadResults = resolved
+      .filter(({ entry, status }) => !entry.read && (TERMINAL_STATUSES.has(status) || status === "worker_lost"))
+      .map(({ entry, status }) => `${entry.job_id.slice(0, 8)}@${entry.peer}:${status}`)
+    const awaiting = resolved
+      .filter(({ status }) => status === "awaiting_approval")
+      .map(({ entry }) => `${entry.job_id.slice(0, 8)}@${entry.peer}`)
+    const running = resolved
+      .filter(({ status }) => status !== "unknown" && status !== "awaiting_approval" && !TERMINAL_STATUSES.has(status) && status !== "worker_lost")
+      .map(({ entry, status }) => `${entry.job_id.slice(0, 8)}@${entry.peer}:${status}`)
+    if (unreadResults.length > 0) lines.push(`Unread results: ${unreadResults.join(", ")}`)
+    if (awaiting.length > 0) lines.push(`Awaiting approval: ${awaiting.join(", ")}`)
     if (running.length > 0) lines.push(`Running jobs: ${running.join(", ")}`)
     const footer =
       format === "antigravity"
         ? "Use the aibridge-dispatch skill to hand work to a peer."
         : "Use the aibridge-dispatch skill or /aibridge:bridge-send to hand work to a peer."
-    lines.push(footer)
-    const text = lines.slice(0, 5).join("\n")
+    const text = [...lines.slice(0, 4), footer].slice(0, 5).join("\n")
     if (format === "antigravity") {
       deps.stdout(JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: text } }] }) + "\n")
     } else {

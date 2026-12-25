@@ -94,6 +94,7 @@ New Zod exports in `src/config/schemas.ts`, added to Closure A of `scripts/gener
     occurred_at: z.string().min(1),
     error: z.string().optional(),
     summary: z.string().max(4096).optional(),
+    approve_hint: z.string().min(1).max(512).optional(),
     handoff: jobHandoffPayloadSchema.optional(),
   }
   ```

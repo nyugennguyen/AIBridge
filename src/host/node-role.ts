@@ -55,7 +55,15 @@ export function nodeRoleFromConfig(config: Record<string, unknown> | null | unde
   readonly role: NodeRole
   readonly runtime: RuntimeKind | null
 } {
-  const role = parseNodeRole(config?.role) ?? DEFAULT_NODE_ROLE
+  const parsedRole = parseNodeRole(config?.role)
+  const role: NodeRole =
+    typeof config?.accept_jobs === "boolean"
+      ? config.accept_jobs
+        ? parsedRole === "both"
+          ? "both"
+          : "worker"
+        : "orchestrator"
+      : (parsedRole ?? DEFAULT_NODE_ROLE)
   if (!roleRunsJobs(role)) return { role, runtime: null }
   const runtimeBlock = config?.runtime
   const kind =
@@ -90,6 +98,6 @@ export function prereqsFor(role: NodeRole, runtime: RuntimeKind | null): readonl
  * absent. `tmux` only backs `aibr start --foreground`, so only a role that runs
  * jobs (and so has a bridge to start that way) lists it.
  */
-export function optionalPrereqsFor(role: NodeRole): readonly string[] {
-  return roleRunsJobs(role) ? ["tmux"] : []
+export function optionalPrereqsFor(_role: NodeRole): readonly string[] {
+  return ["tmux"]
 }

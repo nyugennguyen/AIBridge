@@ -75,6 +75,7 @@ describe("Claude runtime wiring", () => {
     const response = await bridge.app.inject({ method: "GET", url: "/health" })
     expect(response.json()).toEqual({
       ok: true,
+      accept_jobs: true,
       runtime: "claude",
       agent_id: "staging",
       capabilities: ["deploy", "fix-on-branch", "investigate", "run-tests"],

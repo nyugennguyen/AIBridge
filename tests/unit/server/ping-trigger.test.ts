@@ -52,6 +52,7 @@ describe("POST /trigger with capability aibr.ping", () => {
     expect(body.pong).toEqual({
       agent_id: "test-vps",
       role: "worker",
+      accept_jobs: true,
       runtime: "opencode",
       version: CLI_VERSION,
       capabilities: ["testing"],

@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify"
 import type { AppDependencies } from "../app.js"
+import { resolveAcceptJobs } from "../../config/schemas.js"
 import type { BridgeConfig } from "../../config/types.js"
 
 /**
@@ -33,6 +34,8 @@ export function acceptedCapabilities(config: BridgeConfig): readonly string[] {
 
 export interface HealthResponse {
   readonly ok: boolean
+  /** Whether this node accepts `/trigger` jobs (3.3.0, ADR 0015). */
+  readonly accept_jobs: boolean
   /** OpenCode reachability. Present on OpenCode nodes only. */
   readonly opencode?: boolean
   /** The executing runtime. Present on non-OpenCode nodes only, so an OpenCode node's body is unchanged. */
@@ -98,9 +101,18 @@ export function registerHealthRoute(app: FastifyInstance, dependencies: AppDepen
   // names: discovery answers "what will you accept from me", not "what is
   // configured".
   app.get("/health", async (): Promise<HealthResponse> => {
+    if (!resolveAcceptJobs(dependencies.config)) {
+      return {
+        ok: true,
+        accept_jobs: false,
+        agent_id: dependencies.config.agent_id,
+        capabilities: [],
+      }
+    }
     if (dependencies.config.runtime?.kind === "claude") {
       return {
         ok: true,
+        accept_jobs: true,
         runtime: "claude",
         agent_id: dependencies.config.agent_id,
         capabilities: acceptedCapabilities(dependencies.config),
@@ -108,6 +120,7 @@ export function registerHealthRoute(app: FastifyInstance, dependencies: AppDepen
     }
     return {
       ok: true,
+      accept_jobs: true,
       opencode: await dependencies.opencodeClient.health(),
       agent_id: dependencies.config.agent_id,
       capabilities: acceptedCapabilities(dependencies.config),

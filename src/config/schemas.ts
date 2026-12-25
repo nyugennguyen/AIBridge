@@ -374,3 +374,41 @@ export const reportCallbackSchema = z.object({
   /** Deterministic steps the job ran (`pre`, `script`, `post`), in order. */
   script_results: z.array(scriptResultSchema).optional(),
 })
+
+export const jobStatusSchema = z.enum([
+  "received",
+  "accepted",
+  "awaiting_approval",
+  "blocked",
+  "session_created",
+  "running",
+  "reporting",
+  "completed",
+  "failed",
+  "timed_out",
+  "callback_failed",
+])
+
+export const jobPushEventKindSchema = z.enum(["status_changed", "approval_requested", "result", "handoff"])
+
+export const jobHandoffPayloadSchema = z.object({
+  summary: z.string().min(1).max(4096),
+  outcome: z.enum(["completed", "failed", "timed_out", "callback_failed"]),
+  sha: z.string().regex(/^[0-9a-f]{40,64}$/).optional(),
+  findings_count: z.number().int().nonnegative().optional(),
+  artifacts: z.array(z.object({ type: z.string().min(1), path: z.string().min(1) })).optional(),
+})
+
+export const jobStatusEventSchema = z.object({
+  job_id: jobIdSchema,
+  seq: z.number().int().positive(),
+  kind: jobPushEventKindSchema,
+  source_agent_id: z.string().min(1),
+  target_agent_id: z.string().min(1),
+  status: jobStatusSchema,
+  occurred_at: z.string().min(1),
+  error: z.string().max(2000).optional(),
+  summary: z.string().max(4096).optional(),
+  approve_hint: z.string().min(1).max(512).optional(),
+  handoff: jobHandoffPayloadSchema.optional(),
+})

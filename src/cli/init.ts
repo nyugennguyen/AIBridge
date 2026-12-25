@@ -32,18 +32,20 @@ export const INIT_HELP = [
   "aibr init — set up this machine in at most four questions",
   "",
   "Usage:",
-  "  aibr init [--profile <name>] [--role worker|orchestrator|both] [--runtime opencode|claude]",
+  "  aibr init [--profile <name>] [--accept-jobs | --no-accept-jobs] [--runtime opencode|claude]",
   "            [--project <dir>] [--new | --join <code>] [--capabilities a,b] [--port <n>] [--no-start]",
+  "            [--role worker|orchestrator|both] (deprecated)",
   "",
-  "Asks: the node role; the runtime (only when both or neither of opencode and",
-  "claude is installed); the project directory (default: this directory's git",
-  "root; your home directory is refused); and whether to create a new network",
-  "(this machine prints a one-time pairing code) or join one (paste the code).",
-  "Each flag answers its question. Secrets are generated and never shown. A",
-  "worker's bridge is started as a user service (aibr start) unless --no-start.",
-  "--capabilities: what the printed code grants (default: the worker's",
-  "capabilities that need no operator approval). Use \"aibr setup --advanced\"",
-  "for every option. Then run: aibr doctor",
+  "Asks: whether this machine accepts jobs from other nodes (--accept-jobs /",
+  "--no-accept-jobs; deprecated --role still accepted); the runtime (only when",
+  "accepting jobs and both or neither of opencode and claude is installed); the",
+  "project directory (default: this directory's git root; your home directory is",
+  "refused); and whether to create a new network (this machine prints a one-time",
+  "pairing code) or join one (paste the code). Each flag answers its question.",
+  "Secrets are generated and never shown. The bridge is started as a user service",
+  "(aibr start) unless --no-start. --capabilities: what the printed code grants",
+  "(default: the worker's capabilities that need no operator approval). Use",
+  "\"aibr setup --advanced\" for every option. Then run: aibr doctor",
   "",
 ].join("\n")
 
@@ -64,6 +66,7 @@ export interface InitCliDeps {
 
 interface InitArgs {
   readonly profile?: string
+  readonly acceptJobs?: boolean
   readonly role?: NodeRole
   readonly runtime?: RuntimeKind
   readonly project?: string
@@ -90,6 +93,12 @@ export function parseInitArgs(argv: readonly string[]): InitArgs | string {
         out.profile = v
         break
       }
+      case "--accept-jobs":
+        out.acceptJobs = true
+        break
+      case "--no-accept-jobs":
+        out.acceptJobs = false
+        break
       case "--role": {
         const role = parseNodeRole(value())
         if (role === null) return "--role must be worker, orchestrator or both: aibr init --role <worker|orchestrator|both>"
@@ -160,6 +169,9 @@ export function nonInteractivePrompter(): Prompter {
 }
 
 function roleOf(config: Record<string, unknown>): NodeRole {
+  if (typeof config.accept_jobs === "boolean") {
+    return config.accept_jobs ? (parseNodeRole(config.role) === "both" ? "both" : "worker") : "orchestrator"
+  }
   return parseNodeRole(config.role) ?? "worker"
 }
 
@@ -218,6 +230,7 @@ export async function runInitCommand(argv: readonly string[], deps: InitCliDeps)
       outcome = await deps.runSetup(profile, {
         prompter,
         quickstart: {
+          ...(args.acceptJobs !== undefined ? { acceptJobs: args.acceptJobs } : {}),
           ...(args.role !== undefined ? { role: args.role } : {}),
           ...(args.runtime !== undefined ? { runtime: args.runtime } : {}),
           ...(args.project !== undefined ? { projectPath: args.project } : {}),
@@ -245,7 +258,7 @@ export async function runInitCommand(argv: readonly string[], deps: InitCliDeps)
     }
   }
   const role = roleOf(config)
-  const runsBridge = role !== "orchestrator"
+  const acceptsJobs = role !== "orchestrator"
 
   // ── question 4: network ───────────────────────────────────────────────
   let code = args.join
@@ -254,7 +267,7 @@ export async function runInitCommand(argv: readonly string[], deps: InitCliDeps)
     if (!deps.interactive) {
       // Nothing to ask with: a re-run or a scripted worker just starts.
       newNetwork = false
-    } else if (role === "orchestrator") {
+    } else if (!acceptsJobs) {
       const answer = (await prompter.promptInput(
         "Pairing code from the worker (printed by \"aibr init\" or \"aibr enroll issue\" there; Enter to pair later):",
       )).trim()
@@ -272,7 +285,7 @@ export async function runInitCommand(argv: readonly string[], deps: InitCliDeps)
   let peerId: string | null = null
   if (code !== undefined) {
     try {
-      const joined = await deps.join(profile, code, { adoptBearerToken: createdNow && runsBridge })
+      const joined = await deps.join(profile, code, { adoptBearerToken: createdNow })
       peerId = joined.peerId
       for (const line of joined.lines) deps.write(`${line}\n`)
     } catch (error) {
@@ -284,22 +297,20 @@ export async function runInitCommand(argv: readonly string[], deps: InitCliDeps)
     }
   }
 
-  // ── start the bridge (workers) ────────────────────────────────────────
+  // ── start the bridge (every node runs aibr serve, ADR 0015) ──────────
   let started = false
-  if (runsBridge) {
-    if (args.noStart) {
-      deps.write(`Not started (--no-start). Start the bridge with: aibr start --profile ${profile}\n`)
-    } else {
-      const exitCode = await deps.start(profile)
-      started = exitCode === 0
-      if (!started) failed = true
-    }
+  if (args.noStart) {
+    deps.write(`Not started (--no-start). Start the bridge with: aibr start --profile ${profile}\n`)
+  } else {
+    const exitCode = await deps.start(profile)
+    started = exitCode === 0
+    if (!started) failed = true
   }
 
   // ── new network: a code for the next machine ──────────────────────────
   if (newNetwork) {
-    if (!runsBridge) {
-      deps.write("An orchestrator joins a worker's network: run aibr init on the worker first, then paste its code here (aibr enroll join <code>).\n")
+    if (!acceptsJobs) {
+      deps.write("A node with accept_jobs: false joins a worker's network: run aibr init on the worker first, then paste its code here (aibr enroll join <code>).\n")
     } else {
       try {
         const issued = await deps.issue(profile, args.capabilities ?? defaultGrant(config))

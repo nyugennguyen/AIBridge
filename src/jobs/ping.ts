@@ -12,6 +12,7 @@
  * The capability is reserved: it is not a capability profile and not something
  * `allowed_sources[].capabilities` must list. Any enrolled source may ping.
  */
+import { resolveAcceptJobs } from "../config/schemas.js"
 import type { BridgeConfig } from "../config/types.js"
 import type { PongInfo } from "./types.js"
 
@@ -23,6 +24,7 @@ export function buildPong(config: BridgeConfig, sourceAgentId: string, version: 
   return {
     agent_id: config.agent_id,
     role: config.role ?? "worker",
+    accept_jobs: resolveAcceptJobs(config),
     runtime: config.runtime?.kind ?? "opencode",
     version,
     capabilities: [...(source?.capabilities ?? [])],

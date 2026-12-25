@@ -326,13 +326,11 @@ export async function defaultRestartBridges(entry: readonly string[], runner: Pr
   const serviceDeps = defaultUserServiceDeps(runner)
   const outcomes: RestartOutcome[] = []
   for (const profile of listProfileNames()) {
-    let role: string
     try {
-      role = (await loadProfileRunInfo(profile, process.env)).role
+      await loadProfileRunInfo(profile, process.env)
     } catch {
       continue
     }
-    if (role === "orchestrator") continue
     const service = await userServiceState(serviceDeps, profile)
     if (service.running && service.manager !== null) {
       const result = await runner.exec([...entry, "start", "--profile", profile], { timeoutMs: 120_000 })

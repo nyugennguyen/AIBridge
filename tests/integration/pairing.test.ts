@@ -119,13 +119,13 @@ describe("aibr enroll: issue -> join -> dispatch -> revoke", () => {
     const workerSaved = bridgeConfigSchema.parse(await readConfig(s.workerConfigPath))
     expect(workerSaved.security.allowed_sources).toContainEqual({ source_agent_id: "orch", capabilities: ["testing"], requires_plan_approval: [] })
     expect(s.live.security.allowed_sources.map((x) => x.source_agent_id)).toContain("orch")
-    // Orchestrator role: no bridge, so no callback agents[] entry on the worker.
-    expect(workerSaved.agents).toEqual([])
+    // Two-way enrollment (3.3.0): joiner always sends callback_url so the worker can deliver /report and events.
+    expect(workerSaved.agents).toEqual([{ id: "orch", url: "http://orch.tailnet:8787", capabilities: [] }])
 
-    // Orchestrator: agents[] for the worker, token stored 0600, both sides pinned.
+    // Orchestrator: agents[] for the worker, report-only allowed_sources[] (no trigger capabilities), token stored 0600, both sides pinned.
     const orchSaved = bridgeConfigSchema.parse(await readConfig(s.orchConfigPath))
     expect(orchSaved.agents).toEqual([{ id: "test-vps", url: "http://test-vps.tailnet:8787", capabilities: ["testing"] }])
-    expect(orchSaved.security.allowed_sources).toEqual([])
+    expect(orchSaved.security.allowed_sources).toEqual([{ source_agent_id: "test-vps", capabilities: [], requires_plan_approval: [] }])
     const tokenPath = peerBearerTokenPath(s.orchPaths.secretsDir, "test-vps")
     expect(await readFile(tokenPath, "utf8")).toBe(TOKEN)
     expect((await stat(tokenPath)).mode & 0o777).toBe(0o600)
@@ -227,11 +227,11 @@ describe("aibr enroll: issue -> join -> dispatch -> revoke", () => {
     expect(out.join("")).not.toContain("Unknown pairing code")
   })
 
-  it("issue refuses on an orchestrator profile", async () => {
+  it("issue refuses on an accept_jobs: false (or legacy orchestrator) profile", async () => {
     const s = await setup()
     const out: string[] = []
     expect(await runEnrollCommand(["issue", "--profile", "o", "--capabilities", "testing"], cliDeps(s.orchEnv, fetch, out))).toBe(1)
-    expect(out.join("")).toContain("orchestrator")
+    expect(out.join("")).toContain("accept_jobs: false")
   })
 
   it("/enroll is rate limited", async () => {

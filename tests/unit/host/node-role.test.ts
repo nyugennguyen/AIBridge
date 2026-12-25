@@ -18,10 +18,10 @@ describe("node role", () => {
     expect(prereqsFor("both", "claude")).toEqual(["claude", "tailscale"])
   })
 
-  it("optionalPrereqsFor lists tmux only for roles that run jobs", () => {
+  it("optionalPrereqsFor lists tmux for every node (every node runs aibr serve)", () => {
     expect(optionalPrereqsFor("worker")).toEqual(["tmux"])
     expect(optionalPrereqsFor("both")).toEqual(["tmux"])
-    expect(optionalPrereqsFor("orchestrator")).toEqual([])
+    expect(optionalPrereqsFor("orchestrator")).toEqual(["tmux"])
   })
 
   it("parses roles and runtimes, including short forms, and rejects the rest", () => {

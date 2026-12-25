@@ -117,6 +117,34 @@ describe("runMcpSummary", () => {
     expect(out()).not.toContain("t0k")
   })
 
+  it("shows unread results and awaiting approval jobs from dispatch-ledger.json", async () => {
+    const ledgerFiles = {
+      ...FILES,
+      [`${HOME}/.local/state/aibridge/dev/dispatch-ledger.json`]: JSON.stringify({
+        version: 1,
+        imported_legacy: true,
+        entries: [
+          { job_id: "done1234-1", peer: "staging", last_status: "completed", last_event_seq: 2, read: false, dispatched_at: "2026-12-25T10:00:00.000Z", updated_at: "2026-12-25T10:02:00.000Z" },
+          { job_id: "wait1234-2", peer: "staging", last_status: "awaiting_approval", last_event_seq: 1, read: false, dispatched_at: "2026-12-25T10:00:00.000Z", updated_at: "2026-12-25T10:01:00.000Z" },
+          { job_id: "run12345-3", peer: "staging", last_status: "running", last_event_seq: 1, read: false, dispatched_at: "2026-12-25T10:00:00.000Z", updated_at: "2026-12-25T10:00:30.000Z" },
+        ],
+      }),
+    }
+    const { d, out } = deps(() => new Response(JSON.stringify({ ok: true })), ledgerFiles)
+    expect(await runMcpSummary(["--profile", "dev"], d)).toBe(0)
+    const text = out()
+    expect(text.trimEnd().split("\n").length).toBeLessThanOrEqual(5)
+    expect(text).toContain("Unread results: done1234@staging:completed")
+    expect(text).toContain("Awaiting approval: wait1234@staging")
+    expect(text).toContain("Running jobs: run12345@staging:running")
+
+    const agy = deps(() => new Response(JSON.stringify({ ok: true })), ledgerFiles)
+    expect(await runMcpSummary(["--profile", "dev", "--format", "antigravity"], agy.d)).toBe(0)
+    const payload = JSON.parse(agy.out()) as { injectSteps: { systemMessage: { systemMessage: string } }[] }
+    expect(payload.injectSteps[0]!.systemMessage.systemMessage).toContain("Unread results: done1234@staging:completed")
+    expect(payload.injectSteps[0]!.systemMessage.systemMessage).toContain("Awaiting approval: wait1234@staging")
+  })
+
   it("returns 64 on invalid --format and stays silent on errors in antigravity mode", async () => {
     const bad = deps(() => new Response("{}"), FILES)
     expect(await runMcpSummary(["--profile", "dev", "--format", "xml"], bad.d)).toBe(64)

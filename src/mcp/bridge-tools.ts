@@ -18,6 +18,7 @@ import { dirname, join } from "node:path"
 import { bridgeConfigSchema } from "../config/schemas.js"
 import { resolveProfilePaths, validateProfileName, type ProfilePaths } from "../host/paths.js"
 import { prepareSignedRequest } from "./signed-http.js"
+import { FileDispatchLedger, type DispatchLedger, type DispatchLedgerEntry, type DispatchStatus } from "../jobs/dispatch-ledger.js"
 import { PING_CAPABILITY } from "../jobs/ping.js"
 import type { PongInfo } from "../jobs/types.js"
 
@@ -32,6 +33,7 @@ export interface BridgeToolDeps {
   readonly uuid: () => string
   readonly now: () => number
   readonly sleep: (ms: number) => Promise<void>
+  readonly ledgerFactory?: (stateDir: string) => DispatchLedger
 }
 
 export function defaultBridgeToolDeps(): BridgeToolDeps {
@@ -54,6 +56,7 @@ export function defaultBridgeToolDeps(): BridgeToolDeps {
     uuid: () => randomUUID(),
     now: () => Date.now(),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    ledgerFactory: (stateDir) => new FileDispatchLedger(stateDir),
   }
 }
 
@@ -418,11 +421,12 @@ export class BridgeTools {
     const payload = await readJson(response)
     if (!response.ok) throw dispatchError(response.status, payload)
     const returnedId = typeof payload.job_id === "string" ? payload.job_id : jobId
-    await this.recordJob(profile, returnedId, target)
+    const dispatchStatus = (typeof payload.status === "string" ? payload.status : "accepted") as DispatchStatus
+    await this.recordDispatch(profile, returnedId, target, projectDir, capability, dispatchStatus)
     return {
       job_id: returnedId,
       target,
-      status: typeof payload.status === "string" ? payload.status : "accepted",
+      status: dispatchStatus,
       status_url: typeof payload.status_url === "string" ? payload.status_url : `${trimSlash(peer.url)}/jobs/${returnedId}`,
       ...(typeof payload.sha === "string" ? { sha: payload.sha } : {}),
       ...(payload.status === "awaiting_approval" ? { message: awaitingApprovalHint(returnedId, target, payload.approve_hint) } : {}),
@@ -446,7 +450,32 @@ export class BridgeTools {
   }
 
   private async status(jobId: string, target: string): Promise<unknown> {
+    const profile = await this.loadProfile()
+    const ledger = this.ledgerFor(profile)
+    const existing = await ledger.get(jobId).catch(() => undefined)
+    if (existing !== undefined && (TERMINAL_STATUSES.has(existing.last_status) || existing.last_status === "worker_lost")) {
+      return {
+        job_id: jobId,
+        target: existing.peer,
+        status: existing.last_status,
+        final: true,
+        ...(existing.error !== undefined ? { error: existing.error } : {}),
+        updated_at: existing.updated_at,
+        source: "ledger",
+      }
+    }
     const job = await this.fetchJob(jobId, target)
+    if (existing !== undefined && typeof job.status === "string") {
+      await ledger
+        .applyEvent({
+          job_id: jobId,
+          seq: 0,
+          status: job.status as DispatchStatus,
+          ...(typeof job.error === "string" ? { error: job.error } : {}),
+          occurred_at: typeof job.updatedAt === "string" ? job.updatedAt : new Date(this.deps.now()).toISOString(),
+        })
+        .catch(() => undefined)
+    }
     return {
       job_id: jobId,
       target,
@@ -486,7 +515,19 @@ export class BridgeTools {
   }
 
   private async result(jobId: string, target: string): Promise<unknown> {
-    return this.shapeResult(jobId, target, await this.fetchJob(jobId, target))
+    const profile = await this.loadProfile()
+    const ledger = this.ledgerFor(profile)
+    const existing = await ledger.get(jobId).catch(() => undefined)
+    if (existing?.last_report !== undefined) {
+      await ledger.markRead(jobId).catch(() => undefined)
+      return {
+        ...this.shapeResult(jobId, existing.peer, existing.last_report as unknown as Record<string, unknown>),
+        source: "ledger",
+      }
+    }
+    const job = await this.fetchJob(jobId, target)
+    if (existing !== undefined) await ledger.markRead(jobId).catch(() => undefined)
+    return this.shapeResult(jobId, target, job)
   }
 
   private async awaitJob(jobId: string, target: string, timeoutArg: unknown): Promise<unknown> {
@@ -728,31 +769,108 @@ export class BridgeTools {
     return JSON.parse(this.redact(JSON.stringify(await this.fetchJob(jobId, target)))) as Record<string, unknown>
   }
 
-  // ── job ledger (best effort; feeds the SessionStart summary) ───────
+  // ── durable dispatch ledger (3.3.0; replaces mcp-jobs.json) ────────
 
-  private async recordJob(profile: LoadedProfile, jobId: string, target: string): Promise<void> {
-    const path = join(profile.paths.stateDir, "mcp-jobs.json")
+  private readonly ledgers = new Map<string, DispatchLedger>()
+
+  private ledgerFor(profile: LoadedProfile): DispatchLedger {
+    const stateDir = profile.paths.stateDir
+    const cached = this.ledgers.get(stateDir)
+    if (cached !== undefined) return cached
+    const ledger = this.deps.ledgerFactory
+      ? this.deps.ledgerFactory(stateDir)
+      : this.createDepsBackedLedger(stateDir)
+    this.ledgers.set(stateDir, ledger)
+    return ledger
+  }
+
+  private createDepsBackedLedger(stateDir: string): DispatchLedger {
+    const staged = new Map<string, string>()
+    const readFileFn = this.deps.readFile
+    const writeFileFn = this.deps.writeFile
+    return new FileDispatchLedger(stateDir, {
+      now: () => new Date(this.deps.now()).toISOString(),
+      onUnreadable: () => undefined,
+      fs: {
+        mkdir: async () => undefined,
+        readFile: async (path) => {
+          const buf = staged.get(path)
+          if (buf !== undefined) return buf
+          try {
+            return await readFileFn(path)
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error)
+            if (msg.includes("ENOENT") || (error as { code?: unknown } | null)?.code === "ENOENT") {
+              const err = Object.assign(new Error(msg), { code: "ENOENT" })
+              throw err
+            }
+            throw error
+          }
+        },
+        writeFile: async (path, data) => {
+          staged.set(path, data)
+        },
+        rename: async (oldPath, newPath) => {
+          const data = staged.get(oldPath)
+          if (data !== undefined) {
+            staged.delete(oldPath)
+            await writeFileFn(newPath, data)
+          }
+        },
+        unlink: async (path) => {
+          staged.delete(path)
+        },
+      },
+    })
+  }
+
+  private orchestratorSessionId(): string | undefined {
+    const env = this.deps.env
+    const raw =
+      env.CLAUDE_SESSION_ID ??
+      env.ANTIGRAVITY_CONVERSATION_ID ??
+      env.CODEX_THREAD_ID ??
+      env.OPENCODE_SESSION_ID
+    return typeof raw === "string" && raw.trim() !== "" ? raw.trim() : undefined
+  }
+
+  private async recordDispatch(
+    profile: LoadedProfile,
+    jobId: string,
+    target: string,
+    project: string,
+    capability: string,
+    status: DispatchStatus,
+  ): Promise<void> {
     try {
-      let jobs: LedgerEntry[] = []
-      try {
-        jobs = parseLedger(await this.deps.readFile(path))
-      } catch {
-        // first write
-      }
-      jobs.push({ job_id: jobId, target, at: new Date(this.deps.now()).toISOString() })
-      await this.deps.writeFile(path, JSON.stringify(jobs.slice(-LEDGER_LIMIT)))
+      const sessionId = this.orchestratorSessionId()
+      await this.ledgerFor(profile).recordDispatch({
+        job_id: jobId,
+        peer: target,
+        project,
+        capability,
+        status,
+        ...(sessionId !== undefined ? { orchestrator_session_id: sessionId } : {}),
+        at: new Date(this.deps.now()).toISOString(),
+      })
     } catch {
       // never fail a dispatch over bookkeeping
     }
   }
 
-  /** Read the ledger for the SessionStart summary. */
-  async readLedger(profile: LoadedProfile): Promise<LedgerEntry[]> {
+  /** Read the durable dispatch ledger (triggers one-time import of mcp-jobs.json). */
+  async readDispatchLedger(profile: LoadedProfile): Promise<DispatchLedgerEntry[]> {
     try {
-      return parseLedger(await this.deps.readFile(join(profile.paths.stateDir, "mcp-jobs.json")))
+      return await this.ledgerFor(profile).list()
     } catch {
       return []
     }
+  }
+
+  /** Read the ledger for legacy callers (mapped from the durable dispatch ledger). */
+  async readLedger(profile: LoadedProfile): Promise<LedgerEntry[]> {
+    const entries = await this.readDispatchLedger(profile)
+    return entries.map((e) => ({ job_id: e.job_id, target: e.peer, at: e.dispatched_at }))
   }
 
   async fetchJobStatus(profile: LoadedProfile, entry: LedgerEntry): Promise<string | null> {

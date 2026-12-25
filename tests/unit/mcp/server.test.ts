@@ -274,11 +274,51 @@ describe("bridge_dispatch", () => {
     expect(JSON.parse(textOf(result)).code).toBe("invalid_argument")
   })
 
-  it("keeps a best-effort ledger of dispatched jobs", async () => {
+  it("keeps a best-effort durable dispatch ledger of dispatched jobs", async () => {
     const { deps, written } = makeDeps(() => json({ accepted: true, job_id: "job-uuid-1", status: "accepted" }, 202))
     await toolsFor(deps).call("bridge_dispatch", args)
-    const ledger = Object.entries(written).find(([path]) => path.endsWith("mcp-jobs.json"))
-    expect(JSON.parse(ledger?.[1] ?? "[]")[0]).toMatchObject({ job_id: "job-uuid-1", target: "staging" })
+    const ledger = Object.entries(written).find(([path]) => path.endsWith("dispatch-ledger.json"))
+    const parsed = JSON.parse(ledger?.[1] ?? "{}") as { entries?: Array<Record<string, unknown>> }
+    expect(parsed.entries?.[0]).toMatchObject({ job_id: "job-uuid-1", peer: "staging", last_status: "accepted" })
+  })
+
+  it("reads terminal status and cached report from the dispatch ledger without hitting the network", async () => {
+    const { deps, calls, written } = makeDeps(() => json({ error: "should not be called" }, 500))
+    const ledgerState = {
+      version: 1,
+      imported_legacy: true,
+      entries: [
+        {
+          job_id: "cached-job",
+          peer: "staging",
+          last_status: "completed",
+          last_event_seq: 2,
+          read: false,
+          dispatched_at: "2026-12-25T10:00:00.000Z",
+          updated_at: "2026-12-25T10:01:00.000Z",
+          last_report: {
+            status: "completed",
+            summary: "cached summary",
+            findings: [],
+            artifacts: [],
+            started_at: "2026-12-25T10:00:00.000Z",
+            completed_at: "2026-12-25T10:01:00.000Z",
+          },
+        },
+      ],
+    }
+    const origRead = deps.readFile
+    const tools = toolsFor({
+      ...deps,
+      readFile: async (p: string) => (p.endsWith("dispatch-ledger.json") ? JSON.stringify(ledgerState) : origRead(p)),
+    })
+    const statusBody = JSON.parse(textOf(await tools.call("bridge_status", { job_id: "cached-job", target: "staging" })))
+    expect(statusBody).toMatchObject({ job_id: "cached-job", status: "completed", final: true, source: "ledger" })
+    const resultBody = JSON.parse(textOf(await tools.call("bridge_result", { job_id: "cached-job", target: "staging" })))
+    expect(resultBody).toMatchObject({ job_id: "cached-job", status: "completed", final: true, summary: "cached summary", source: "ledger" })
+    expect(calls).toHaveLength(0)
+    const updated = JSON.parse(Object.entries(written).find(([p]) => p.endsWith("dispatch-ledger.json"))?.[1] ?? "{}") as { entries?: Array<{ read: boolean }> }
+    expect(updated.entries?.[0]?.read).toBe(true)
   })
 })
 

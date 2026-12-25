@@ -124,10 +124,11 @@ describe("runVerify per node role", () => {
     })
   })
 
-  it("an orchestrator never looks for tmux", async () => {
+  it("an orchestrator checks optional tmux and warns on deprecated role", async () => {
     const { report, probed } = await verifyWith({ ...baseConfig, role: "orchestrator" }, ["claude", "tailscale"])
-    expect(probed).toEqual(["which claude", "which tailscale"])
-    expect(report.checks.some((c) => c.name === "tmux")).toBe(false)
+    expect(probed).toEqual(["which claude", "which tailscale", "which tmux"])
+    expect(report.checks.some((c) => c.name === "tmux")).toBe(true)
+    expect(report.checks.find((c) => c.name === "node-role")?.status).toBe("warn")
   })
 
   it("worker + claude: requires claude, not opencode, and does not want an OpenCode password", async () => {
@@ -141,24 +142,25 @@ describe("runVerify per node role", () => {
     expect(report.ok).toBe(true)
   })
 
-  it("orchestrator: requires only claude and tailscale", async () => {
+  it("orchestrator: requires only claude and tailscale (with deprecated role warning)", async () => {
     const { report, probed } = await verifyWith(
       { ...baseConfig, role: "orchestrator" },
-      ["claude", "tailscale"],
+      ["claude", "tailscale", "tmux"],
     )
 
-    expect(probed).toEqual(["which claude", "which tailscale"])
+    expect(probed).toEqual(["which claude", "which tailscale", "which tmux"])
     expect(report.checks.find((c) => c.name === "node-role")?.message).toBe("Node role: orchestrator")
+    expect(report.checks.find((c) => c.name === "node-role")?.status).toBe("warn")
     expect(report.ok).toBe(true)
   })
 
   it("orchestrator: accepts agy when claude is missing", async () => {
     const { report, probed } = await verifyWith(
       { ...baseConfig, role: "orchestrator" },
-      ["agy", "tailscale"],
+      ["agy", "tailscale", "tmux"],
     )
 
-    expect(probed).toEqual(["which claude", "which agy", "which tailscale"])
+    expect(probed).toEqual(["which claude", "which agy", "which tailscale", "which tmux"])
     expect(report.checks.find((c) => c.name === "prereq-agy")?.status).toBe("pass")
     expect(report.ok).toBe(true)
   })

@@ -28,6 +28,7 @@ function facts(overrides: { role?: "worker" | "orchestrator" | "both"; running?:
     info: {
       profile: "dev",
       role: overrides.role ?? "worker",
+      acceptJobs: (overrides.role ?? "worker") !== "orchestrator",
       runtimeKind: "claude",
       ingressMode: "engine",
       bridgeHost: "100.64.0.1",
@@ -187,8 +188,8 @@ describe("buildDoctorReport", () => {
     expect(report.lines.filter((l) => l.status === "skip").map((l) => l.section)).toEqual(["bridge", "peers"])
   })
 
-  it("fails an orchestrator with no peers, with the join command", async () => {
-    const d = deps({ cfg: config({ role: "orchestrator", runtime: null }) })
+  it("checks bridge status and fails an orchestrator with no peers, with the join command", async () => {
+    const d = deps({ cfg: config({ role: "orchestrator", acceptJobs: false, hasLegacyRole: true, runtime: null }) })
     let statusAsked = false
     const report = await buildDoctorReport("dev", {
       ...d,
@@ -197,8 +198,10 @@ describe("buildDoctorReport", () => {
         return facts()
       },
     })
-    expect(statusAsked).toBe(false)
+    expect(statusAsked).toBe(true)
     assertEveryFailHasFix(report)
+    const deprecated = report.lines.find((l) => l.section === "node" && l.message.includes('deprecated "role"'))
+    expect(deprecated).toMatchObject({ status: "warn" })
     const peers = report.lines.find((l) => l.section === "peers")
     expect(peers).toMatchObject({ status: "fail", fix: expect.stringContaining("aibr enroll join <code> --profile dev") })
   })

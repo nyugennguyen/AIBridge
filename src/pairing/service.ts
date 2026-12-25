@@ -16,6 +16,7 @@ import { createPublicKey, randomBytes, verify as edVerify } from "node:crypto"
 import { access, unlink } from "node:fs/promises"
 import type { FastifyRequest } from "fastify"
 import { z } from "zod"
+import { resolveAcceptJobs } from "../config/schemas.js"
 import type { BridgeConfig, RequestSigningMode } from "../config/types.js"
 import { readConfig, writeConfig } from "../host/profile-store.js"
 import type { ProfilePaths } from "../host/paths.js"
@@ -75,9 +76,9 @@ export async function issuePairingCode(input: {
   readonly now?: () => number
 }): Promise<IssuedPairingCode> {
   const { config } = input
-  if (config.role === "orchestrator") {
+  if (!resolveAcceptJobs(config)) {
     throw new PairingError(
-      "This profile is an orchestrator: it runs no bridge for a peer to pair with. Issue the code on the worker, then run `aibr enroll join <code>` here.",
+      "This profile has accept_jobs: false: it does not accept /trigger jobs, so it cannot issue worker pairing codes. Issue the code on the worker, then run `aibr enroll join <code>` here.",
       "not_a_worker",
     )
   }
@@ -487,16 +488,18 @@ export async function applyJoinToProfile(input: {
     const security = raw.security as Record<string, unknown> | undefined
     authMode = typeof security?.auth_mode === "string" ? security.auth_mode : "bearer-token"
     upsertAgent(raw, { id: input.join.agent.id, url: input.join.agent.url, capabilities: [...input.join.agent.capabilities] }, { keepCapabilities: false })
-    if (role !== "orchestrator") ensureAllowedSource(raw, input.join.agent.id)
+    // Every node runs `aibr serve` (3.3.0, ADR 0015), so the worker always
+    // becomes an allowed report/event source with empty trigger capabilities.
+    ensureAllowedSource(raw, input.join.agent.id)
   })
   await storePeerBearerToken(input.paths, input.join.agent.id, input.join.bearerToken)
   if (input.join.bearerToken !== null && authMode === "bearer-token") {
     const sharedPath = `${input.paths.secretsDir}/bearer_token`
     if (!(await exists(sharedPath))) {
       await writePrivateFile(sharedPath, input.join.bearerToken)
-    } else if (role !== "orchestrator") {
+    } else {
       notes.push(
-        "This profile already had its own bearer token; reports from the worker are sent with the worker's token, so keep both nodes on one token or set auth_mode accordingly.",
+        "This profile already had its own bearer token; for multi-worker nodes, use auth_mode \"none\" with security.request_signing \"required\" (signature-only inbound auth) or keep nodes on one shared token.",
       )
     }
   }

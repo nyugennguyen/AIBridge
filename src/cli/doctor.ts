@@ -53,6 +53,8 @@ export interface DoctorReport {
 
 export interface DoctorConfigFacts {
   readonly role: "worker" | "orchestrator" | "both"
+  readonly acceptJobs?: boolean
+  readonly hasLegacyRole?: boolean
   readonly runtime: string | null
   readonly agentId: string
   readonly agents: readonly { readonly id: string; readonly url: string }[]
@@ -237,30 +239,38 @@ export async function buildDoctorReport(
     return finish(profile, lines)
   }
 
-  // 2. bridge: whichever of the service and tmux runs it, and /health.
-  let bridgeUp = config.role === "orchestrator"
-  if (config.role !== "orchestrator") {
-    try {
-      const facts = await deps.statusFacts(profile)
-      const status = decideStatus(facts)
-      lines.push(statusLine(status, facts))
-      bridgeUp = status.kind === "healthy"
-      if (facts.service.running && facts.service.manager === "systemd" && deps.linger !== undefined && (await deps.linger()) === false) {
-        lines.push({
-          section: "bridge",
-          status: "warn",
-          message: "systemd stops this user service when you log out (linger is off)",
-          fix: `sudo loginctl enable-linger ${deps.env.USER ?? "$USER"}`,
-        })
-      }
-    } catch (error) {
-      lines.push({ section: "bridge", status: "fail", message: `Bridge status unknown: ${error instanceof Error ? error.message : String(error)}`, fix: `aibr status --profile ${profile}` })
+  const acceptsJobs = config.acceptJobs ?? config.role !== "orchestrator"
+  if (config.hasLegacyRole === true) {
+    lines.push({
+      section: "node",
+      status: "warn",
+      message: `Config uses deprecated "role" ("${config.role}"); replace it with "accept_jobs": ${acceptsJobs}`,
+      fix: `Set "accept_jobs": ${acceptsJobs} and remove "role" from profile "${profile}" config.json (or re-run aibr setup --profile ${profile})`,
+    })
+  }
+
+  // 2. bridge: whichever of the service and tmux runs it, and /health (every node runs aibr serve, ADR 0015).
+  let bridgeUp = false
+  try {
+    const facts = await deps.statusFacts(profile)
+    const status = decideStatus(facts)
+    lines.push(statusLine(status, facts))
+    bridgeUp = status.kind === "healthy"
+    if (facts.service.running && facts.service.manager === "systemd" && deps.linger !== undefined && (await deps.linger()) === false) {
+      lines.push({
+        section: "bridge",
+        status: "warn",
+        message: "systemd stops this user service when you log out (linger is off)",
+        fix: `sudo loginctl enable-linger ${deps.env.USER ?? "$USER"}`,
+      })
     }
+  } catch (error) {
+    lines.push({ section: "bridge", status: "fail", message: `Bridge status unknown: ${error instanceof Error ? error.message : String(error)}`, fix: `aibr status --profile ${profile}` })
   }
 
   // 3. peers: a signed no-op job to every peer this node calls.
   if (config.agents.length === 0) {
-    if (config.role === "orchestrator") {
+    if (!acceptsJobs) {
       lines.push({
         section: "peers",
         status: "fail",
@@ -283,7 +293,7 @@ export async function buildDoctorReport(
     }
   } else if (options.ping === false) {
     for (const agent of config.agents) lines.push({ section: "peers", status: "skip", message: `ping ${agent.id}: skipped (--no-ping)` })
-  } else if (config.role !== "orchestrator" && !bridgeUp) {
+  } else if (!bridgeUp) {
     // A ping would still reach the peer, but its report could not come back.
     for (const agent of config.agents) {
       lines.push({ section: "peers", status: "skip", message: `ping ${agent.id}: skipped until this node's bridge runs` })

@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply } from "fastify"
-import { triggerRequestSchema, triggerResponseSchema } from "../../config/schemas.js"
+import { resolveAcceptJobs, triggerRequestSchema, triggerResponseSchema } from "../../config/schemas.js"
 import { createAuthProvider } from "../../security/auth-provider.js"
 import { assertProjectAllowed } from "../../security/allowlist.js"
 import { assertSourceAuthorized } from "../../security/source-authorization.js"
@@ -45,6 +45,13 @@ export function registerTriggerRoute(app: FastifyInstance, dependencies: AppDepe
     const trigger = parsed.data
 
     if (trigger.target_agent_id !== dependencies.config.agent_id) return reply.code(404).send({ error: "Target agent not found here" })
+
+    if (!resolveAcceptJobs(dependencies.config)) {
+      return reply.code(409).send({
+        error: "This node is not accepting jobs (accept_jobs: false)",
+        code: "node_not_accepting_jobs",
+      })
+    }
 
     // Before 3.1.2 the OpenCode runtime took this caller-written field as an
     // approval. It no longer grants anything on any runtime; say so once per

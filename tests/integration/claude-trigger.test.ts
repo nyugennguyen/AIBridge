@@ -350,6 +350,7 @@ describe("POST /trigger with runtime.kind claude", () => {
     const response = await h.app.inject({ method: "GET", url: "/health" })
     expect(response.json()).toEqual({
       ok: true,
+      accept_jobs: true,
       runtime: "claude",
       agent_id: "test-vps",
       capabilities: ["deploy", "fix-on-branch", "investigate", "no-such-profile", "slow"],

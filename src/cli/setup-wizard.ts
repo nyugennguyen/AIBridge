@@ -136,6 +136,7 @@ export interface SetupWizardDeps {
 
 /** Answers `aibr init` already has from its flags; each one skips its question. */
 export interface QuickstartAnswers {
+  readonly acceptJobs?: boolean
   readonly role?: NodeRole
   readonly runtime?: RuntimeKind
   readonly projectPath?: string
@@ -825,16 +826,17 @@ export interface WizardState {
 
 // ── Role & runtime ─────────────────────────────────────────────────────────
 
-async function promptNodeRole(io: WizardIo, defaultRole: NodeRole): Promise<NodeRole> {
+async function promptAcceptJobs(io: WizardIo, defaultAcceptJobs: boolean): Promise<boolean> {
+  const def = defaultAcceptJobs ? "yes" : "no"
   for (;;) {
     const raw = await io.prompter.promptInput(
-      `Node role — worker (runs jobs here), orchestrator (Claude Code or Antigravity dispatches work from here), ` +
-        `or both [${defaultRole}]:`,
+      `Does this machine accept jobs from other nodes? (yes/no) [${def}]:`,
     )
-    if (raw.trim() === "") return defaultRole
-    const role = parseNodeRole(raw)
-    if (role !== null) return role
-    io.write(`"${raw.trim()}" is not a role. Type worker, orchestrator, or both.\n`)
+    const v = raw.trim().toLowerCase()
+    if (v === "") return defaultAcceptJobs
+    if (v === "yes" || v === "y" || v === "true" || v === "worker" || v === "both") return true
+    if (v === "no" || v === "n" || v === "false" || v === "orchestrator") return false
+    io.write(`"${raw.trim()}" is not valid. Type yes or no (accept_jobs).\n`)
   }
 }
 
@@ -927,10 +929,26 @@ export async function runSetupWizard(deps: SetupWizardDeps): Promise<SetupOutcom
   // the answer: a Claude-only orchestrator has no use for tmux or opencode and
   // must not be blocked on them.
   const current = nodeRoleFromConfig(existing)
+  const hasCurrentAcceptJobs = typeof existing?.accept_jobs === "boolean"
   const hasCurrentRole = existing !== null && parseNodeRole(existing.role) !== null
+  const defaultAcceptJobs = hasCurrentAcceptJobs
+    ? (existing!.accept_jobs as boolean)
+    : hasCurrentRole
+      ? roleRunsJobs(current.role)
+      : true
   const quick = deps.quickstart
-  const role = quick?.role ?? (await promptNodeRole(io, hasCurrentRole ? current.role : DEFAULT_NODE_ROLE))
-  const runtime: RuntimeKind | null = roleRunsJobs(role)
+  const role: NodeRole =
+    quick?.acceptJobs !== undefined
+      ? quick.acceptJobs
+        ? "worker"
+        : "orchestrator"
+      : quick?.role !== undefined
+        ? quick.role
+        : (await promptAcceptJobs(io, defaultAcceptJobs))
+          ? "worker"
+          : "orchestrator"
+  const acceptJobs = roleRunsJobs(role)
+  const runtime: RuntimeKind | null = acceptJobs
     ? (quick?.runtime ?? (await chooseRuntime(io, existing !== null ? current.runtime : null)))
     : null
 
@@ -1245,7 +1263,7 @@ async function runSetupSteps(io: WizardIo, ctx: SetupContext): Promise<SetupOutc
   // An existing profile is the base, so keys this wizard does not author
   // (ingress_mode, custom permissions, extra projects) survive an
   // update. Keys it does author are overwritten below.
-  const { runtime: _previousRuntime, ...baseWithoutRuntime } = base
+  const { runtime: _previousRuntime, role: _legacyRole, ...baseWithoutRuntime } = base
   // A Claude worker answers capabilities with capability_profiles, so the
   // OpenCode-era defaults ("development", "orchestration") would make every
   // trigger a 403. Only the untouched default is swapped; typed lists are kept.
@@ -1259,9 +1277,7 @@ async function runSetupSteps(io: WizardIo, ctx: SetupContext): Promise<SetupOutc
   const config: Record<string, unknown> = {
     ...baseWithoutRuntime,
     agent_id: agentId,
-    // Role and runtime are read by `aibr verify` (per-role checks) and by the
-    // runtime layer. The current schema is a non-strict object and tolerates them.
-    role,
+    accept_jobs: role !== "orchestrator",
     ...(runtime !== null
       ? { runtime: { ...(isRecord(base.runtime) ? base.runtime : {}), kind: runtime } }
       : {}),
@@ -1384,8 +1400,8 @@ async function runSetupSteps(io: WizardIo, ctx: SetupContext): Promise<SetupOutc
   // confirmation: the unit is `KeepAlive`, so loading one whose config does not
   // match turns a setup mistake into a restart loop.
   let daemon: DaemonOutcome | undefined
-  if (role !== "orchestrator" && quick === undefined) {
-    daemon = await installAndMaybeStartDaemon(io, env, profileName, ingressModeOf(baseBridge), runtime, paths)
+  if (quick === undefined) {
+    daemon = await installAndMaybeStartDaemon(io, env, profileName, ingressModeOf(baseBridge), role === "orchestrator" ? null : runtime, paths)
   }
 
   return {

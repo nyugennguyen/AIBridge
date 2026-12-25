@@ -49,6 +49,7 @@ const INGRESS_CLOSURE: readonly ContractSpec[] = [
   { exportName: "triggerRequestSchema", file: "trigger-request", sourceFile: "src/config/schemas.ts", source: configSchemas.triggerRequestSchema },
   { exportName: "triggerResponseSchema", file: "trigger-response", sourceFile: "src/config/schemas.ts", source: configSchemas.triggerResponseSchema },
   { exportName: "reportCallbackSchema", file: "report-callback", sourceFile: "src/config/schemas.ts", source: configSchemas.reportCallbackSchema },
+  { exportName: "jobStatusEventSchema", file: "job-status-event", sourceFile: "src/config/schemas.ts", source: configSchemas.jobStatusEventSchema },
   { exportName: "bridgeConfigSchema", file: "bridge-config", sourceFile: "src/config/schemas.ts", source: configSchemas.bridgeConfigSchema },
   { exportName: "allowedSourceSchema", file: "allowed-source", sourceFile: "src/config/schemas.ts", source: configSchemas.allowedSourceSchema },
   { exportName: "agentConfigSchema", file: "agent-config", sourceFile: "src/config/schemas.ts", source: configSchemas.agentConfigSchema },

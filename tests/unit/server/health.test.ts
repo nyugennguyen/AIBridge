@@ -37,6 +37,7 @@ describe("GET /health discovery identity", () => {
     // sees a BOUNDED body, so an accidental extra field is a failure here.
     expect(response.json()).toEqual({
       ok: true,
+      accept_jobs: true,
       opencode: true,
       agent_id: "probe-target",
       capabilities: ["analysis", "deployment", "testing"],
@@ -90,9 +91,30 @@ describe("GET /health discovery identity", () => {
 
     expect(response.json()).toEqual({
       ok: true,
+      accept_jobs: true,
       opencode: false,
       agent_id: "probe-target",
       capabilities: ["analysis", "deployment", "testing"],
+    })
+  })
+
+  it("reports accept_jobs: false with empty capabilities without probing opencode", async () => {
+    class ThrowingOpencodeClient extends FakeOpencodeClient {
+      override async health(): Promise<boolean> {
+        throw new Error("should not probe opencode when accept_jobs is false")
+      }
+    }
+    const { app } = await buildTestApp({
+      config: { ...discoveryConfig(), accept_jobs: false },
+      opencodeClient: new ThrowingOpencodeClient(),
+    })
+    const response = await app.inject({ method: "GET", url: "/health" })
+    expect(response.statusCode).toBe(200)
+    expect(response.json()).toEqual({
+      ok: true,
+      accept_jobs: false,
+      agent_id: "probe-target",
+      capabilities: [],
     })
   })
 

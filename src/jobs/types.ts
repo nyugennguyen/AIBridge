@@ -87,6 +87,7 @@ export interface RuntimeJobResult {
 export interface PongInfo {
   agent_id: string
   role: string
+  accept_jobs?: boolean
   runtime: string
   version: string
   /** Capabilities this node accepts from the caller (its `allowed_sources` entry). */

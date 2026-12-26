@@ -41,12 +41,30 @@ export interface PermissionPolicy {
   decide(tool: string, operatorApproved: boolean): PermissionDecision
 }
 
+export interface OpencodePermissionRule {
+  readonly permission: string
+  readonly pattern: string
+  readonly action: "allow" | "ask" | "deny"
+}
+
+export interface OpencodeCreateSessionOptions {
+  readonly permission?: readonly OpencodePermissionRule[]
+  readonly agent?: string
+  readonly model?: { readonly id: string; readonly providerID: string; readonly variant?: string }
+}
+
+export interface OpencodeSessionUsage {
+  readonly cost?: number
+  readonly tokens?: { readonly input?: number; readonly output?: number; readonly reasoning?: number }
+}
+
 export interface OpencodeClient {
   health(): Promise<boolean>
-  createSession(title: string, directory: string): Promise<CreateSessionResult>
+  createSession(title: string, directory: string, options?: OpencodeCreateSessionOptions): Promise<CreateSessionResult>
   sendPromptAsync(sessionId: string, prompt: string, directory: string, policy?: OpencodePromptPolicy): Promise<void>
   subscribeEvents(directory: string): Promise<AsyncIterable<OpencodeEvent>>
   getSessionStatus(sessionId: string): Promise<SessionStatus>
+  getSessionUsage?(sessionId: string): Promise<OpencodeSessionUsage | undefined>
   replyPermission(sessionId: string, permissionId: string, response: PermissionDecision): Promise<void>
   abortSession(sessionId: string): Promise<void>
 }
@@ -54,6 +72,7 @@ export interface OpencodeClient {
 export interface OpencodePromptPolicy {
   readonly system?: string
   readonly tools?: Readonly<Record<string, boolean>>
+  readonly agent?: string
 }
 
 export interface PermissionPolicyConfig {

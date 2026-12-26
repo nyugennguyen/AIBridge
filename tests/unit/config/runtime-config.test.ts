@@ -40,14 +40,14 @@ describe("bridge config back-compat", () => {
   it("accepts exactly the keys the setup wizard writes", () => {
     const base = readExample("dev-main.example.json")
     for (const role of ["worker", "orchestrator", "both"]) {
-      for (const kind of ["opencode", "claude"]) {
+      for (const kind of ["opencode", "claude", "codex"]) {
         const parsed = bridgeConfigSchema.parse({ ...base, bridge: { ...(base.bridge as object), ingress_mode: "engine" }, role, runtime: { kind } })
         expect(parsed.role).toBe(role)
         expect(parsed.runtime.kind).toBe(kind)
       }
     }
     expect(bridgeConfigSchema.safeParse({ ...base, role: "leader" }).success).toBe(false)
-    expect(bridgeConfigSchema.safeParse({ ...base, runtime: { kind: "codex" } }).success).toBe(false)
+    expect(bridgeConfigSchema.safeParse({ ...base, runtime: { kind: "unknown" } }).success).toBe(false)
   })
 
   it("allows accept_jobs: false and role: orchestrator without an opencode block", () => {

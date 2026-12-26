@@ -80,6 +80,7 @@ src/
 
 - `router/` is the optional ingress router (`aibr-router`), written in Rust for sub-millisecond commit-before-202 admission. It is enabled with `bridge.ingress_mode: "router"`; router mode admits on the bearer token only (no request signing, no Claude Code runtime).
 - *(The `aibr-ipc` and `aibr-pty` crates, `aibr-tui` and the TUI were removed in 3.1.1, ADR 0014.)*
+- **Local resource rule (CI-only Cargo builds):** Do **not** run `cargo build` or `cargo test` locally on low-RAM dev machines (`router/src/contracts.rs` is ~127k+ lines of generated `serde` derives, so `rustc` debug builds can spike 3.5–5+ GiB RSS and freeze the host). Leave Rust router compilation, testing, and error checking to GitHub Actions CI (`.github/workflows/ci.yml`). Only run `bun run generate:contracts` when Zod contract schemas change (it reuses the prebuilt `--release` `aibr-contract-gen` binary), and run TypeScript `build`, `typecheck`, and `bun test` commands sequentially on low-RAM hosts.
 
 ### Not yet wired
 

@@ -38,9 +38,10 @@
  * they are gone before their worktrees are swept and before any job is
  * interrupted, relaunched or reported.
  */
+import { effectiveRuntimeKind } from "../config/schemas.js"
 import type { BridgeConfig } from "../config/types.js"
 import { approvalRequired } from "../planning/approval.js"
-import { authorizeClaudeCapability } from "../runtime/claude-job-runner.js"
+import { authorizeRuntimeCapability } from "../runtime/job-runner.js"
 import { assertProjectAllowed } from "../security/allowlist.js"
 import { assertSourceAuthorized } from "../security/source-authorization.js"
 import type { TaskGraphSyncer } from "../tasks/types.js"
@@ -84,8 +85,9 @@ export function relaunchRefusal(job: JobRecord, config: BridgeConfig): string | 
 
   let needsApproval: boolean
   // Optional chaining: a hand-built config object (tests, embedders) may predate the field.
-  if ((config.runtime?.kind ?? "opencode") === "claude") {
-    const decision = authorizeClaudeCapability(config, trigger)
+  const effectiveRuntime = effectiveRuntimeKind(config, trigger.project_dir)
+  if (effectiveRuntime === "claude" || effectiveRuntime === "codex") {
+    const decision = authorizeRuntimeCapability(config, trigger, effectiveRuntime)
     if (!decision.ok) return decision.body.error
     needsApproval = decision.approvalRequired
   } else {

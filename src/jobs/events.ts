@@ -474,11 +474,16 @@ export class InMemoryJobEventLog extends BoundedJobEventLog {
 }
 
 /** Appends without letting a failure reach the caller: the event log is advisory, never a reason to fail a job. */
-export async function appendJobEvent(log: JobEventLog | undefined, jobId: string, event: JobEventInput): Promise<void> {
-  if (log === undefined) return
+export async function appendJobEvent(
+  log: JobEventLog | undefined,
+  jobId: string,
+  event: JobEventInput,
+): Promise<JobEvent | undefined> {
+  if (log === undefined) return undefined
   try {
-    await log.append(jobId, event)
+    return await log.append(jobId, event)
   } catch {
     /* a lost event must not fail the job */
+    return undefined
   }
 }

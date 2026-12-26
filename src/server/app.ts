@@ -1,5 +1,6 @@
 import Fastify from "fastify"
 import type { FastifyInstance } from "fastify"
+import type { EffectiveRuntimeKind } from "../config/schemas.js"
 import type { BridgeConfig } from "../config/types.js"
 import type { JobRecord } from "../jobs/types.js"
 import type { JobManager } from "../jobs/manager.js"
@@ -11,6 +12,7 @@ import { registerJobsRoute } from "./routes/jobs.js"
 import { registerJobApiRoutes, type JobEventStreamLimits } from "./routes/job-api.js"
 import type { JobEventLog } from "../jobs/events.js"
 import { registerReportRoute } from "./routes/report.js"
+import { registerJobEventsIngestRoute } from "./routes/job-events-ingest.js"
 import { registerTriggerRoute } from "./routes/trigger.js"
 import type { ShadowIngressMirror } from "./shadow.js"
 import type { ClaudeJobRunner } from "../runtime/claude-job-runner.js"
@@ -21,6 +23,24 @@ import type { RepoWorkspaceManager } from "../runtime/repo-workspace.js"
 import { InMemoryApprovalLedger, type ApprovalLedger } from "../jobs/approval-ledger.js"
 import type { DispatchLedger } from "../jobs/dispatch-ledger.js"
 import { registerOperatorRoutes } from "./routes/operator.js"
+
+export interface AppJobRunnerLaunch {
+  readonly job: JobRecord
+  readonly cwd: string
+  readonly timeoutSeconds: number
+  readonly runtimeSessionId?: string
+  readonly startedAtMs?: number
+}
+
+export interface AppJobRunnerPort {
+  start(job: JobRecord): Promise<AppJobRunnerLaunch>
+  monitor(launch: AppJobRunnerLaunch): Promise<JobRecord | undefined>
+  hasCapacity?(): boolean
+  stopAll?(reason?: string, waitMs?: number): Promise<string[]>
+  stop?(jobId: string, reason: string, waitMs?: number): Promise<"stopping" | "already_stopping" | "not_active">
+  isActive?(jobId: string): boolean
+  supportsRuntime?(kind: EffectiveRuntimeKind): boolean
+}
 
 export interface AppDependencies {
   config: BridgeConfig
@@ -56,7 +76,12 @@ export interface AppDependencies {
    * falling back to OpenCode.
    */
   claudeJobRunner?: Pick<ClaudeJobRunner, "start" | "monitor"> &
-    Partial<Pick<ClaudeJobRunner, "hasCapacity" | "stopAll" | "stop" | "isActive">>
+    Partial<Pick<ClaudeJobRunner, "hasCapacity" | "stopAll" | "stop" | "isActive" | "supportsRuntime">>
+  /**
+   * Unified multi-runtime `JobRunner` (3.3.0, ADR 0020). When present, routes
+   * prefer it over `claudeJobRunner`.
+   */
+  jobRunner?: AppJobRunnerPort
   /**
    * What `GET /jobs/:id/events` reads. Absent: the job manager's own log
    * (`JobManager.eventLog`), else an empty in-memory one.
@@ -101,6 +126,10 @@ export interface AppDependencies {
   readonly pairing?: PairingAcceptor
 }
 
+export function activeJobRunner(dependencies: Pick<AppDependencies, "jobRunner" | "claudeJobRunner">): AppJobRunnerPort | undefined {
+  return dependencies.jobRunner ?? dependencies.claudeJobRunner
+}
+
 export function createApp(dependencies: AppDependencies): FastifyInstance {
   const app = Fastify({ bodyLimit: 1_048_576, logger: false })
   // One ledger for the trigger route (approval requested) and the operator
@@ -111,6 +140,7 @@ export function createApp(dependencies: AppDependencies): FastifyInstance {
   registerJobsRoute(app, dependencies)
   registerJobApiRoutes(app, dependencies)
   registerReportRoute(app, dependencies)
+  registerJobEventsIngestRoute(app, dependencies)
   registerEnrollRoute(app, dependencies)
   registerOperatorRoutes(app, dependencies)
   return app

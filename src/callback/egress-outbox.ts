@@ -98,12 +98,32 @@ export class EgressOutboxStore {
     readonly agents: readonly AgentOriginConfig[]
     readonly nowMs?: number
   }): EgressOutboxRow {
-    // 1. Resolve and validate destination origin BEFORE anything else
-    const { origin } = assertDestinationOriginAllowed(params.callbackUrl, params.agents)
+    return this.enqueuePayload({
+      outboxId: params.outboxId ?? `egress_${randomBytes(12).toString("hex")}`,
+      jobId: params.jobId,
+      destinationUrl: params.callbackUrl,
+      payload: params.report,
+      agents: params.agents,
+      ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
+    })
+  }
 
-    const outboxId = params.outboxId ?? `egress_${randomBytes(12).toString("hex")}`
+  /**
+   * Enqueues any JSON payload (reports or job status events) after validating
+   * the destination origin against `config.agents[].url` (F-02).
+   * Deduplicates idempotently on `outboxId`.
+   */
+  enqueuePayload(params: {
+    readonly outboxId: string
+    readonly jobId: string
+    readonly destinationUrl: string
+    readonly payload: unknown
+    readonly agents: readonly AgentOriginConfig[]
+    readonly nowMs?: number
+  }): EgressOutboxRow {
+    const { origin } = assertDestinationOriginAllowed(params.destinationUrl, params.agents)
     const nowMs = params.nowMs ?? Date.now()
-    const payloadJson = JSON.stringify(params.report)
+    const payloadJson = JSON.stringify(params.payload)
 
     this.#driver.run(
       `INSERT INTO egress_outbox (
@@ -111,16 +131,16 @@ export class EgressOutboxStore {
         created_at_ms, next_attempt_at_ms, attempts, status
       ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'pending')
       ON CONFLICT(outbox_id) DO NOTHING`,
-      outboxId,
+      params.outboxId,
       params.jobId,
-      params.callbackUrl,
+      params.destinationUrl,
       origin,
       payloadJson,
       nowMs,
       nowMs,
     )
 
-    return this.get(outboxId)!
+    return this.get(params.outboxId)!
   }
 
   get(outboxId: string): EgressOutboxRow | null {
@@ -170,6 +190,50 @@ export class EgressOutboxStore {
     )
 
     return { token, rows }
+  }
+
+  /**
+   * Claims one specific pending record by `outboxId` without touching unrelated rows.
+   */
+  claimById(outboxId: string, nowMs: number): { readonly token: string; readonly row: EgressOutboxRow | null } {
+    const token = randomBytes(16).toString("hex")
+    const result = this.#driver.run(
+      `UPDATE egress_outbox
+       SET status = 'sending',
+           claim_token = ?,
+           claimed_at_ms = ?,
+           attempts = attempts + 1
+       WHERE outbox_id = ?
+         AND status = 'pending'
+         AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ?)`,
+      token,
+      nowMs,
+      outboxId,
+      nowMs,
+    )
+    if (result.changes === 0) return { token, row: null }
+    return { token, row: this.get(outboxId) }
+  }
+
+  /**
+   * Marks a claimed row permanently failed with `errorCode` (retained for audit).
+   */
+  markTerminal(outboxId: string, claimToken: string, errorCode: string): void {
+    const code = errorCode.slice(0, 128)
+    this.#driver.run(
+      `UPDATE egress_outbox
+       SET status = 'failed',
+           claim_token = NULL,
+           claimed_at_ms = NULL,
+           next_attempt_at_ms = NULL,
+           last_error = ?,
+           terminal_error = ?
+       WHERE outbox_id = ? AND claim_token = ? AND status = 'sending'`,
+      code,
+      code,
+      outboxId,
+      claimToken,
+    )
   }
 
   /**
@@ -278,6 +342,8 @@ export class EgressOutboxStore {
       readonly signer?: RequestSigner
       /** Per-request timeout; default `EGRESS_REQUEST_TIMEOUT_MS`. A timeout requeues the row like any failure. */
       readonly timeoutMs?: number
+      /** When true (status event pushes to 3.2.x peers), HTTP 404 marks the row terminal `peer_unsupported`. */
+      readonly treat404AsTerminal?: boolean
     },
   ): Promise<void> {
     const fetcher = options?.fetcher ?? fetch
@@ -310,6 +376,8 @@ export class EgressOutboxStore {
 
       if (response.ok) {
         this.acknowledge(row.outbox_id, claimToken)
+      } else if (response.status === 404 && options?.treat404AsTerminal === true) {
+        this.markTerminal(row.outbox_id, claimToken, "peer_unsupported")
       } else {
         this.fail(row.outbox_id, claimToken, `HTTP_${response.status}`, nowMs)
       }

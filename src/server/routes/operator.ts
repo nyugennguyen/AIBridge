@@ -13,9 +13,10 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
+import { effectiveRuntimeKind } from "../../config/schemas.js"
 import type { JobRecord } from "../../jobs/types.js"
 import { authorizeOperatorRequest } from "../../security/operator-auth.js"
-import type { AppDependencies } from "../app.js"
+import { activeJobRunner, type AppDependencies } from "../app.js"
 import { atCapacityBody, launchClaudeJob, terminalReporter } from "./claude-dispatch.js"
 import { dispatchOpencodeJob, settleFailedDispatch } from "./opencode-dispatch.js"
 
@@ -47,8 +48,6 @@ export function pendingJobView(job: JobRecord): Record<string, unknown> {
 
 export function registerOperatorRoutes(app: FastifyInstance, dependencies: AppDependencies): void {
   const report = terminalReporter(dependencies)
-  // Optional chaining: a hand-built config object (tests, embedders) may predate the field.
-  const runtimeKind = dependencies.config.runtime?.kind ?? "opencode"
   /** Job ids with a decision in flight: two concurrent approvals cannot both launch. */
   const deciding = new Set<string>()
 
@@ -93,11 +92,21 @@ export function registerOperatorRoutes(app: FastifyInstance, dependencies: AppDe
       // Runtime checks come BEFORE the decision is recorded: a full node or an
       // unhealthy OpenCode server leaves the job awaiting approval, so the
       // operator can simply retry.
-      if (runtimeKind === "claude") {
-        if (dependencies.claudeJobRunner === undefined) {
-          return reply.code(503).send({ error: "Claude Code runtime is not available", code: "runtime_unavailable" })
+      const effectiveRuntime = effectiveRuntimeKind(dependencies.config, job.trigger.project_dir)
+      const runner = activeJobRunner(dependencies)
+      const useRunner =
+        effectiveRuntime === "claude" ||
+        effectiveRuntime === "codex" ||
+        (effectiveRuntime === "opencode" && runner?.supportsRuntime?.("opencode") === true)
+      if (useRunner) {
+        if (runner === undefined || (runner.supportsRuntime !== undefined && !runner.supportsRuntime(effectiveRuntime))) {
+          const message =
+            effectiveRuntime === "claude"
+              ? "Claude Code runtime is not available"
+              : `${effectiveRuntime} runtime is not available`
+          return reply.code(503).send({ error: message, code: "runtime_unavailable" })
         }
-        if (dependencies.claudeJobRunner.hasCapacity?.() === false) return reply.code(429).send(atCapacityBody(dependencies))
+        if (runner.hasCapacity?.() === false) return reply.code(429).send(atCapacityBody(dependencies))
       } else if (!(await dependencies.opencodeClient.health())) {
         return reply.code(503).send({ error: "OpenCode server unhealthy", code: "runtime_unavailable" })
       }
@@ -114,7 +123,7 @@ export function registerOperatorRoutes(app: FastifyInstance, dependencies: AppDe
         at: decidedAt,
       })
       const approved = await dependencies.jobManager.approve(jobId, decidedAt)
-      if (runtimeKind !== "claude") return await launchApprovedOpencodeJob(approved, reply)
+      if (!useRunner) return await launchApprovedOpencodeJob(approved, reply)
       const launched = await launchClaudeJob(approved, dependencies, { reportFailure: true })
       if (!launched.ok) return reply.code(launched.statusCode).send(launched.body)
       return reply.code(200).send({
@@ -196,7 +205,7 @@ export function registerOperatorRoutes(app: FastifyInstance, dependencies: AppDe
   app.post("/operator/stop-all-jobs", async (request, reply) => {
     const refused = guard(request, reply)
     if (refused !== undefined) return refused
-    const runner = dependencies.claudeJobRunner
+    const runner = activeJobRunner(dependencies)
     if (runner?.stopAll === undefined) return { stopped: [] }
     const stopped = await runner.stopAll()
     if (stopped.length > 0) {

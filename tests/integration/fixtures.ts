@@ -136,6 +136,8 @@ export interface BuildTestAppOverrides {
   operatorToken?: string | null
   /** The Claude job runner, for a config whose `runtime.kind` is `claude`. */
   claudeJobRunner?: AppDependencies["claudeJobRunner"]
+  /** Unified multi-runtime `JobRunner` (3.3.0, ADR 0020). */
+  jobRunner?: AppDependencies["jobRunner"]
   /** Phase 4/5 seams: repository pinning, approval ledger, reporting, same-host check. */
   repoWorkspaces?: AppDependencies["repoWorkspaces"]
   approvalLedger?: AppDependencies["approvalLedger"]
@@ -159,6 +161,7 @@ export async function buildTestApp(overrides: BuildTestAppOverrides = {}) {
     monitorSession: async () => undefined,
     taskGraphSyncer,
     ...(overrides.claudeJobRunner === undefined ? {} : { claudeJobRunner: overrides.claudeJobRunner }),
+    ...(overrides.jobRunner === undefined ? {} : { jobRunner: overrides.jobRunner }),
     ...(overrides.repoWorkspaces === undefined ? {} : { repoWorkspaces: overrides.repoWorkspaces }),
     ...(overrides.approvalLedger === undefined ? {} : { approvalLedger: overrides.approvalLedger }),
     ...(overrides.reportTerminalJob === undefined ? {} : { reportTerminalJob: overrides.reportTerminalJob }),

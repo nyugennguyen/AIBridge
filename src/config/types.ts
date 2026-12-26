@@ -21,6 +21,7 @@ import type {
   planMetadataSchema,
   projectConfigSchema,
   projectOrchestratorSchema,
+  projectRuntimeSchema,
   remoteDependencySchema,
   requestSigningModeSchema,
   repositoryConfigSchema,
@@ -51,6 +52,7 @@ export type OrchestratorKind = z.infer<typeof orchestratorKindSchema>
 export type PlanMetadata = z.infer<typeof planMetadataSchema>
 export type ProjectConfig = z.infer<typeof projectConfigSchema>
 export type ProjectOrchestrator = z.infer<typeof projectOrchestratorSchema>
+export type ProjectRuntime = z.infer<typeof projectRuntimeSchema>
 export type RemoteDependency = z.infer<typeof remoteDependencySchema>
 export type RequestSigningMode = z.infer<typeof requestSigningModeSchema>
 export type RepositoryConfig = z.infer<typeof repositoryConfigSchema>

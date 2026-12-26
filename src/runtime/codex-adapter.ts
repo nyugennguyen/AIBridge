@@ -6,7 +6,7 @@ import type { Readable, Writable } from "node:stream"
 import { digestDispatchEnvelope, digestJson } from "../orchestration/digest.js"
 import { contractErrorSchema, type ContractError, type Result } from "../orchestration/errors.js"
 import { DEFAULT_RUNTIME_PROBE_TIMEOUT_MS, DEFAULT_TERMINATION_GRACE_PERIOD_MS } from "./constants.js"
-import { isPathContained, redactSecretsFromText, sanitizeChildProcessEnv } from "./sanitizer.js"
+import { CODEX_PROVIDER_ENV_KEYS, isPathContained, redactSecretsFromText, sanitizeChildProcessEnv } from "./sanitizer.js"
 import {
   adapterCapabilityReportSchema,
   agentInstallationSchema,
@@ -53,8 +53,31 @@ export type SpawnFunction = (
     cwd?: string
     env?: Record<string, string>
     stdio?: ("pipe" | "ignore" | "inherit")[]
+    /** Leader of a new process group (and session) on POSIX. */
+    detached?: boolean
   },
 ) => ProcessHandle
+
+/** Launch-time sandbox, approval, and isolation settings for `codex exec` (0.180.0). */
+export interface CodexLaunchProfile {
+  readonly sandbox: "read-only" | "workspace-write" | "danger-full-access"
+  readonly approvalsReviewer?: "user" | "auto-review"
+  readonly approveForMe?: boolean
+  readonly ignoreUserConfig?: boolean
+  readonly ignoreRules?: boolean
+}
+
+/** Structured run data extracted from the Codex JSONL stream. */
+export interface CodexRunUsage {
+  readonly providerSessionId: string
+  readonly model?: string
+  readonly inputTokens?: number
+  readonly cachedInputTokens?: number
+  readonly outputTokens?: number
+  readonly errors: readonly string[]
+  readonly exitCode?: number | null
+  readonly signal?: string | null
+}
 
 export interface CodexRuntimeAdapterOptions {
   executablePath?: string
@@ -66,6 +89,8 @@ export interface CodexRuntimeAdapterOptions {
   projects: {
     resolve(scope: { projectId: string; projectPathId: string; nodeId: string }): Promise<Result<string>>
   }
+  launchProfile?: (request: LaunchAgentRequest) => CodexLaunchProfile
+  trackProcess?: (info: { dispatchId: string; pid: number; processGroup: boolean }) => (() => void) | undefined
   spawn?: SpawnFunction
   now?: () => string
   nextId?: (kind: string) => string
@@ -76,10 +101,27 @@ interface CodexActiveSession {
   reference: RuntimeSessionReference
   process: ProcessHandle
   directory: string
+  providerSessionId: string
+  model?: string
+  lastAgentMessage?: string
+  inputTokens?: number
+  cachedInputTokens?: number
+  outputTokens?: number
+  errors: string[]
+  stderrTail: string
   bufferedEvents: AgentRuntimeEvent[]
   collectedResult?: AgentResult
   isExited: boolean
   exitCode: number | null
+  signal: string | null
+  processGroupOwned: boolean
+  untrack?: () => void
+}
+
+const MAX_STDERR_TAIL = 4_096
+
+function truncateText(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`
 }
 
 export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
@@ -139,6 +181,9 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
   readonly #probeTimeoutMs: number
   readonly #env: NodeJS.ProcessEnv
   readonly #projects: CodexRuntimeAdapterOptions["projects"]
+  readonly #launchProfile?: CodexRuntimeAdapterOptions["launchProfile"]
+  readonly #trackProcess?: CodexRuntimeAdapterOptions["trackProcess"]
+  readonly #ownsProcessGroups: boolean
   readonly #spawn: SpawnFunction
   readonly #now: () => string
   readonly #nextId: (kind: string) => string
@@ -154,6 +199,9 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
     this.#installationId = options.installationId
     this.displayName = options.displayName ?? "Codex CLI"
     this.#projects = options.projects
+    this.#launchProfile = options.launchProfile
+    this.#trackProcess = options.trackProcess
+    this.#ownsProcessGroups = options.spawn === undefined && process.platform !== "win32"
     this.#now = options.now ?? (() => new Date().toISOString())
     this.#nextId = options.nextId ?? ((kind) => `${kind}-${randomUUID()}`)
     this.#spawn = options.spawn ?? ((cmd, args, opts) => defaultSpawn(cmd, args, opts) as unknown as ProcessHandle)
@@ -163,6 +211,21 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
 
   sessionReference(sessionId: string): RuntimeSessionReference | undefined {
     return this.#sessions.get(sessionId)?.reference
+  }
+
+  usageFor(sessionId: string): CodexRunUsage | undefined {
+    const active = this.#sessions.get(sessionId)
+    if (!active) return undefined
+    return {
+      providerSessionId: active.providerSessionId,
+      ...(active.model !== undefined ? { model: active.model } : {}),
+      ...(active.inputTokens !== undefined ? { inputTokens: active.inputTokens } : {}),
+      ...(active.cachedInputTokens !== undefined ? { cachedInputTokens: active.cachedInputTokens } : {}),
+      ...(active.outputTokens !== undefined ? { outputTokens: active.outputTokens } : {}),
+      errors: [...active.errors],
+      exitCode: active.exitCode,
+      signal: active.signal,
+    }
   }
 
   async detect(nodeContext: NodeContext): Promise<Result<AgentInstallation[]>> {
@@ -327,31 +390,36 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
   async interrupt(session: RuntimeSession, _operation: RuntimeOperationContext): Promise<Result<void>> {
     const active = this.#sessions.get(session.sessionId)
     if (!active) return success(undefined)
-    try {
-      active.process.kill("SIGINT")
-      return success(undefined)
-    } catch {
-      return success(undefined)
-    }
+    this.#signalActive(active, "SIGINT")
+    return success(undefined)
   }
 
   async terminate(session: RuntimeSession, _operation: RuntimeOperationContext): Promise<Result<void>> {
     const active = this.#sessions.get(session.sessionId)
     if (!active) return success(undefined)
+    this.#signalActive(active, "SIGTERM")
+    const timer = setTimeout(() => {
+      if (!active.isExited) {
+        this.#signalActive(active, "SIGKILL")
+      }
+    }, DEFAULT_TERMINATION_GRACE_PERIOD_MS)
+    if (typeof timer.unref === "function") timer.unref()
+    return success(undefined)
+  }
+
+  #signalActive(active: CodexActiveSession, signal: NodeJS.Signals): void {
     try {
-      active.process.kill("SIGTERM")
-      setTimeout(() => {
-        if (!active.isExited) {
-          try {
-            active.process.kill("SIGKILL")
-          } catch {
-            /* ignore */
-          }
+      if (active.processGroupOwned && active.process.pid !== undefined) {
+        try {
+          process.kill(-active.process.pid, signal)
+          return
+        } catch {
+          // fall back to direct child signal
         }
-      }, DEFAULT_TERMINATION_GRACE_PERIOD_MS)
-      return success(undefined)
+      }
+      active.process.kill(signal)
     } catch {
-      return success(undefined)
+      /* ignore already exited */
     }
   }
 
@@ -378,10 +446,13 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
     }
 
     if (active.isExited && active.exitCode !== 0) {
+      const tail = active.stderrTail.trim()
       return success({
         schemaVersion: 1,
         outcome: "failed",
-        summary: `Process terminated with exit code ${active.exitCode}`,
+        summary: tail
+          ? `Process terminated with exit code ${active.exitCode}: ${truncateText(tail, 1_000)}`
+          : `Process terminated with exit code ${active.exitCode}`,
       })
     }
 
@@ -471,7 +542,25 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
     }
 
     const compiled = RoleBinder.compileForCodex(request)
-    args.push("-s", compiled.toolPolicy.sandbox)
+    if (this.#launchProfile !== undefined) {
+      const profile = this.#launchProfile(request)
+      args.push("-s", profile.sandbox)
+      if (profile.approvalsReviewer !== undefined) {
+        args.push("--approvals-reviewer", profile.approvalsReviewer)
+      }
+      // Never pass --approve-for-me on read-only profiles: codex-cli 0.180.0 forces workspace-write.
+      if (profile.approveForMe === true && profile.sandbox !== "read-only") {
+        args.push("--approve-for-me")
+      }
+      if (profile.ignoreUserConfig !== false) {
+        args.push("--ignore-user-config")
+      }
+      if (profile.ignoreRules !== false) {
+        args.push("--ignore-rules")
+      }
+    } else {
+      args.push("-s", compiled.toolPolicy.sandbox)
+    }
 
     if (request.dispatchEnvelope.model) {
       args.push("-m", request.dispatchEnvelope.model)
@@ -479,7 +568,7 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
 
     args.push(compiled.prompt)
 
-    const sanitizedEnv = sanitizeChildProcessEnv(this.#env, ["OPENAI_API_KEY"])
+    const sanitizedEnv = sanitizeChildProcessEnv(this.#env, CODEX_PROVIDER_ENV_KEYS)
 
     let child: ProcessHandle
     try {
@@ -487,19 +576,36 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
         cwd: directory,
         env: sanitizedEnv,
         stdio: ["pipe", "pipe", "pipe"],
+        detached: this.#ownsProcessGroups,
       })
     } catch (err) {
       return failure("runtime_failure", "runtime.launch.spawn_failed", `Failed to spawn Codex CLI: ${String(err)}`, request.operation.correlationId)
     }
+
+    const untrack =
+      child.pid !== undefined && this.#trackProcess !== undefined
+        ? this.#trackProcess({
+            dispatchId: request.dispatchEnvelope.dispatchId,
+            pid: child.pid,
+            processGroup: this.#ownsProcessGroups,
+          })
+        : undefined
 
     const active: CodexActiveSession = {
       session,
       reference,
       process: child,
       directory,
+      providerSessionId,
+      ...(request.dispatchEnvelope.model !== undefined ? { model: request.dispatchEnvelope.model } : {}),
+      errors: [],
+      stderrTail: "",
       bufferedEvents: [],
       isExited: false,
       exitCode: null,
+      signal: null,
+      processGroupOwned: this.#ownsProcessGroups,
+      untrack,
     }
 
     this.#sessions.set(session.sessionId, active)
@@ -528,13 +634,23 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
       }
     })
 
-    active.process.stderr?.on("data", (_chunk: Buffer) => {
-      // Stderr is captured if process diagnostic logging is active
+    active.process.stderr?.on("data", (chunk: Buffer) => {
+      const cleaned = redactSecretsFromText(chunk.toString("utf8"))
+      const combined = active.stderrTail + cleaned
+      active.stderrTail = combined.length > MAX_STDERR_TAIL ? combined.slice(-MAX_STDERR_TAIL) : combined
     })
 
-    active.process.on("exit", (code) => {
+    active.process.on("exit", (code, signal) => {
       active.isExited = true
       active.exitCode = code
+      active.signal = signal
+      active.untrack?.()
+      active.untrack = undefined
+    })
+
+    active.process.on("error", () => {
+      active.untrack?.()
+      active.untrack = undefined
     })
   }
 
@@ -546,9 +662,10 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
 
     const eventType = typeof event.type === "string" ? event.type : ""
 
-    if (eventType === "thread.created" || eventType === "session.created") {
+    if (eventType === "thread.started" || eventType === "thread.created" || eventType === "session.created") {
       const handle = typeof event.thread_id === "string" ? event.thread_id : typeof event.session_id === "string" ? event.session_id : undefined
       if (handle) {
+        active.providerSessionId = handle
         active.reference = runtimeSessionReferenceSchema.parse({
           ...active.reference,
           adapterMetadata: {
@@ -563,10 +680,84 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
       return
     }
 
+    if (eventType === "item.started") {
+      const item = event.item as Record<string, unknown> | undefined
+      if (item?.type === "command_execution") {
+        const command = redactSecretsFromText(String(item.command ?? ""))
+        active.bufferedEvents.push(
+          this.#createLifecycleEvent(active, "working", `Tool call: command_execution (${truncateText(command, 200)})`, "hook", "authoritative"),
+        )
+        return
+      }
+    }
+
+    if (eventType === "item.completed") {
+      const item = event.item as Record<string, unknown> | undefined
+      if (item?.type === "command_execution") {
+        const exitCode = item.exit_code ?? "unknown"
+        active.bufferedEvents.push(
+          this.#createLifecycleEvent(active, "working", `Tool result: command_execution (exit ${String(exitCode)})`, "hook", "authoritative"),
+        )
+        return
+      }
+      if (item?.type === "agent_message" && typeof item.text === "string") {
+        const cleaned = redactSecretsFromText(item.text)
+        active.lastAgentMessage = cleaned
+        active.bufferedEvents.push(
+          this.#createLifecycleEvent(active, "working", `Message: ${truncateText(cleaned, 500)}`, "hook", "authoritative"),
+        )
+        return
+      }
+      if (item?.type === "reasoning" && typeof item.text === "string") {
+        const cleaned = redactSecretsFromText(item.text)
+        active.bufferedEvents.push(
+          this.#createLifecycleEvent(active, "working", `Reasoning: ${truncateText(cleaned, 300)}`, "hook", "authoritative"),
+        )
+        return
+      }
+    }
+
+    if (eventType === "turn.failed" || eventType === "error") {
+      const nested = event.error as { message?: unknown } | undefined
+      const rawMessage =
+        typeof nested?.message === "string"
+          ? nested.message
+          : typeof event.message === "string"
+            ? event.message
+            : "Codex turn failed"
+      const summary = redactSecretsFromText(rawMessage)
+      active.errors.push(summary)
+      active.collectedResult = agentResultSchema.parse({
+        schemaVersion: 1,
+        outcome: "failed",
+        summary,
+      })
+      active.bufferedEvents.push(
+        agentRuntimeEventSchema.parse({
+          ...this.#eventScope(active),
+          type: "result_available",
+          result: active.collectedResult,
+        }),
+      )
+      return
+    }
+
     if (eventType === "turn.completed" || eventType === "result") {
+      const usage = event.usage as Record<string, unknown> | undefined
+      if (usage !== undefined && typeof usage === "object") {
+        if (typeof usage.input_tokens === "number") active.inputTokens = usage.input_tokens
+        if (typeof usage.cached_input_tokens === "number") active.cachedInputTokens = usage.cached_input_tokens
+        if (typeof usage.output_tokens === "number") active.outputTokens = usage.output_tokens
+      }
       const isSuccess = event.status !== "failed" && event.outcome !== "failed"
       const outcome = isSuccess ? "succeeded" : "failed"
-      const summary = typeof event.summary === "string" ? event.summary : typeof event.message === "string" ? event.message : "Task execution completed"
+      const rawSummary =
+        typeof event.summary === "string"
+          ? event.summary
+          : typeof event.message === "string"
+            ? event.message
+            : active.lastAgentMessage ?? "Task execution completed"
+      const summary = redactSecretsFromText(rawSummary)
       active.collectedResult = agentResultSchema.parse({
         schemaVersion: 1,
         outcome,
@@ -591,16 +782,12 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
   }
 
   async #deliverPrompt(active: CodexActiveSession, promptText: string): Promise<Result<void>> {
-    if (active.process.stdin && !active.process.stdin.destroyed && !active.isExited) {
-      try {
-        active.process.stdin.write(promptText + "\n")
-        return success(undefined)
-      } catch {
-        return failure("runtime_failure", "runtime.prompt.failed", "Failed to write prompt to Codex stdin.")
-      }
-    }
-
+    // codex-cli 0.180.0 runs one prompt per `exec` process; follow-ups always
+    // use `codex exec resume --json <thread_id> <prompt>` (never stdin writes).
     const args = ["exec", "resume", "--json"]
+    if (this.#launchProfile !== undefined) {
+      args.push("--ignore-user-config", "--ignore-rules")
+    }
     if (!existsSync(join(active.directory, ".git"))) {
       args.push("--skip-git-repo-check")
     }
@@ -609,12 +796,24 @@ export class CodexRuntimeAdapter implements AgentRuntimeAdapter {
     try {
       const resumedChild = this.#spawn(this.#executablePath, args, {
         cwd: active.directory,
-        env: sanitizeChildProcessEnv(this.#env, ["OPENAI_API_KEY"]),
+        env: sanitizeChildProcessEnv(this.#env, CODEX_PROVIDER_ENV_KEYS),
         stdio: ["pipe", "pipe", "pipe"],
+        detached: this.#ownsProcessGroups,
       })
+      active.untrack?.()
+      active.untrack =
+        resumedChild.pid !== undefined && this.#trackProcess !== undefined
+          ? this.#trackProcess({
+              dispatchId: active.session.dispatchId,
+              pid: resumedChild.pid,
+              processGroup: this.#ownsProcessGroups,
+            })
+          : undefined
       active.process = resumedChild
       active.isExited = false
       active.exitCode = null
+      active.signal = null
+      active.processGroupOwned = this.#ownsProcessGroups
       this.#wireProcessStreams(active)
       return success(undefined)
     } catch (err) {

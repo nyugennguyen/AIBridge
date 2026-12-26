@@ -1,3 +1,6 @@
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { parseAntigravityPluginList, parsePluginList, runPluginCommand, type PluginCommandDeps } from "../../../src/cli/plugin.js"
 import type { ProcessResult, ProcessRunner } from "../../../src/host/types.js"
@@ -83,7 +86,7 @@ describe("aibr plugin install claude", () => {
   it("rejects bad scope and unknown targets with a usage exit", async () => {
     const h = harness(() => ({}))
     expect(await runPluginCommand(["install", "claude", "--scope", "galaxy"], h.deps)).toBe(64)
-    expect(await runPluginCommand(["install", "codex"], h.deps)).toBe(64)
+    expect(await runPluginCommand(["install", "unknown-harness"], h.deps)).toBe(64)
     expect(h.argvs).toHaveLength(0)
   })
 
@@ -250,5 +253,74 @@ describe("aibr plugin install/status/uninstall antigravity", () => {
 
     const missing = harness((argv) => (argv.includes("uninstall") ? { exitCode: 1, stderr: "Plugin not found" } : undefined))
     expect(await runPluginCommand(["uninstall", "antigravity"], missing.deps)).toBe(0)
+  })
+})
+
+describe("aibr plugin codex & opencode (3.3-E3-T2)", () => {
+  function tempDeps(responder: Responder) {
+    const root = mkdtempSync(join(tmpdir(), "aibr-plugin-rt-"))
+    const homeDir = join(root, "home")
+    const cwd = join(root, "proj")
+    const h = harness(responder)
+    const deps: PluginCommandDeps = {
+      ...h.deps,
+      packageRoot: process.cwd(),
+      aibrExecutable: "/opt/bin/aibr",
+      homeDir,
+      cwd,
+    }
+    return { ...h, deps, root, homeDir, cwd }
+  }
+
+  it("installs, checks status, and uninstalls codex MCP + SKILL.md (user & project scope)", async () => {
+    const h = tempDeps((argv) => (argv[0] === "codex" && argv[2] === "get" ? { exitCode: 0, stdout: "aibridge" } : {}))
+    expect(await runPluginCommand(["install", "codex"], h.deps)).toBe(0)
+    expect(joined(h.argvs)).toContain("codex mcp add aibridge -- /opt/bin/aibr mcp serve")
+    const userSkill = join(h.homeDir, ".agents/skills/aibridge-dispatch/SKILL.md")
+    expect(existsSync(userSkill)).toBe(true)
+
+    expect(await runPluginCommand(["status", "codex"], h.deps)).toBe(0)
+    expect(h.out()).toContain("installed, skill installed")
+
+    expect(await runPluginCommand(["uninstall", "codex"], h.deps)).toBe(0)
+    expect(joined(h.argvs)).toContain("codex mcp remove aibridge")
+    expect(existsSync(userSkill)).toBe(false)
+
+    // Project scope installs under cwd/.agents/skills.
+    expect(await runPluginCommand(["install", "codex", "--scope", "project"], h.deps)).toBe(0)
+    expect(existsSync(join(h.cwd, ".agents/skills/aibridge-dispatch/SKILL.md"))).toBe(true)
+
+    // Invalid flags & missing CLI.
+    expect(await runPluginCommand(["install", "codex", "--scope", "local"], h.deps)).toBe(64)
+    expect(await runPluginCommand(["install", "codex", "--deny-secrets"], h.deps)).toBe(64)
+    const missing = tempDeps(() => ({ exitCode: 127, stderr: "not found" }))
+    expect(await runPluginCommand(["install", "codex"], missing.deps)).toBe(2)
+  })
+
+  it("installs, checks status, and cleanly uninstalls opencode MCP + SKILL.md without clobbering other keys", async () => {
+    const h = tempDeps((argv) => (argv[0] === "opencode" && argv[2] === "list" ? { stdout: "aibridge  local  enabled" } : {}))
+    expect(await runPluginCommand(["install", "opencode"], h.deps)).toBe(0)
+    expect(joined(h.argvs)).toContain("opencode mcp add --global aibridge -- /opt/bin/aibr mcp serve")
+    const userSkill = join(h.homeDir, ".config/opencode/skills/aibridge-dispatch/SKILL.md")
+    expect(existsSync(userSkill)).toBe(true)
+
+    expect(await runPluginCommand(["status", "opencode"], h.deps)).toBe(0)
+    expect(h.out()).toContain("installed, skill installed")
+
+    // Seed opencode.json with another MCP server and verify uninstall keeps it.
+    const cfgPath = join(h.homeDir, ".config/opencode/opencode.json")
+    writeFileSync(cfgPath, JSON.stringify({ theme: "dark", mcp: { aibridge: { type: "local" }, other: { type: "local" } } }, null, 2))
+    expect(await runPluginCommand(["uninstall", "opencode"], h.deps)).toBe(0)
+    expect(existsSync(userSkill)).toBe(false)
+    expect(JSON.parse(readFileSync(cfgPath, "utf8"))).toEqual({ theme: "dark", mcp: { other: { type: "local" } } })
+
+    // Project scope omits --global.
+    const proj = tempDeps(() => ({}))
+    expect(await runPluginCommand(["install", "opencode", "--scope", "project"], proj.deps)).toBe(0)
+    expect(joined(proj.argvs)).toContain("opencode mcp add aibridge -- /opt/bin/aibr mcp serve")
+    expect(existsSync(join(proj.cwd, ".opencode/skills/aibridge-dispatch/SKILL.md"))).toBe(true)
+
+    const missing = tempDeps(() => ({ exitCode: 127, stderr: "not found" }))
+    expect(await runPluginCommand(["install", "opencode"], missing.deps)).toBe(2)
   })
 })

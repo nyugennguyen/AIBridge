@@ -19,6 +19,8 @@ import type {
   ScriptResult,
   TriggerRequest,
 } from "../config/types.js"
+import { authorizeCapabilityForRuntime, type EffectiveRuntimeKind } from "../config/schemas.js"
+import { approvalRequired } from "../planning/approval.js"
 import { LaunchRefusedError, type JobManager } from "../jobs/manager.js"
 import type { JobRecord, RuntimeJobResult } from "../jobs/types.js"
 import { appendJobEvent, type JobEventLog } from "../jobs/events.js"
@@ -87,6 +89,41 @@ export function worktreePathId(jobId: string): string {
 export function jobTimeoutSeconds(config: BridgeConfig, trigger: TriggerRequest): number {
   const profile = capabilityProfile(config, trigger.capability)
   return Math.min(profile?.timeout_s ?? trigger.timeout_seconds, MAX_DISPATCH_TIMEOUT_SECONDS)
+}
+
+export type RuntimeCapabilityDecision =
+  | {
+      readonly ok: true
+      readonly name: string
+      readonly profile: CapabilityProfile
+      /** The job must be held as `awaiting_approval` until an operator approves it on this node. */
+      readonly approvalRequired: boolean
+    }
+  | { readonly ok: false; readonly statusCode: 403; readonly body: { readonly error: string; readonly code: string } }
+
+/**
+ * Authorizes a capability for an effective worker runtime (`claude`, `codex`,
+ * `opencode`) — ADR 0020 fail-closed check.
+ */
+export function authorizeRuntimeCapability(
+  config: BridgeConfig,
+  trigger: TriggerRequest,
+  runtimeKind: EffectiveRuntimeKind,
+): RuntimeCapabilityDecision {
+  const profile = capabilityProfile(config, trigger.capability)
+  if (profile === undefined) {
+    return { ok: false, statusCode: 403, body: { error: "Unknown capability profile", code: "unknown_capability_profile" } }
+  }
+  const auth = authorizeCapabilityForRuntime(config.capability_profiles, trigger.capability, runtimeKind)
+  if (!auth.ok) {
+    return { ok: false, statusCode: 403, body: { error: auth.error, code: auth.code } }
+  }
+  return {
+    ok: true,
+    name: trigger.capability,
+    profile,
+    approvalRequired: approvalRequired(config, trigger, { profileRequiresApproval: profile.requires_approval }),
+  }
 }
 
 /** The slice of `RepoWorkspaceManager` the runner drives. */
@@ -235,6 +272,11 @@ export class JobRunner {
         env: sourceEnv,
         knownSecrets: [...(options.knownSecrets ?? []), ...providerSecrets],
       })
+  }
+
+  /** Whether this runner has a driver registered for `kind`. */
+  supportsRuntime(kind: WorkerRuntimeKind): boolean {
+    return this.#driver?.kind === kind || this.#drivers[kind] !== undefined
   }
 
   /** Whether another job may start now (`limits.max_concurrent_jobs`). */

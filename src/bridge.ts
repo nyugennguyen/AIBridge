@@ -1,5 +1,5 @@
 import { join } from "node:path"
-import { resolveAcceptJobs } from "./config/schemas.js"
+import { effectiveRuntimeKind, resolveAcceptJobs } from "./config/schemas.js"
 import { createRuntime, type RuntimeOptions } from "./ingress/runtime.js"
 import { FileApprovalLedger } from "./jobs/approval-ledger.js"
 import { FileDispatchLedger } from "./jobs/dispatch-ledger.js"
@@ -127,6 +127,7 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
       // Present only when `runtime.kind` is `claude`; the OpenCode client above
       // is then an inert stand-in that is never contacted.
       ...(runtime.claudeJobRunner ? { claudeJobRunner: runtime.claudeJobRunner } : {}),
+      ...(runtime.jobRunner ? { jobRunner: runtime.jobRunner } : {}),
       ...(runtime.repoWorkspaces ? { repoWorkspaces: runtime.repoWorkspaces } : {}),
       // Approval requests, operator decisions and kill-switch use (ADR 0013).
       approvalLedger: new FileApprovalLedger(join(options.stateDir, "approvals.jsonl")),
@@ -150,9 +151,13 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
   // longer reaches them: on close the bridge stops them (whole groups), and
   // each job is failed and reported by its own monitor.
   const claudeJobRunner = runtime.claudeJobRunner
-  if (claudeJobRunner !== undefined) {
+  const jobRunner = runtime.jobRunner
+  if (claudeJobRunner !== undefined || jobRunner !== undefined) {
     app.addHook("preClose", async () => {
-      await claudeJobRunner.stopAll(STOPPED_BY_BRIDGE_SHUTDOWN, SHUTDOWN_STOP_WAIT_MS)
+      await Promise.all([
+        claudeJobRunner?.stopAll(STOPPED_BY_BRIDGE_SHUTDOWN, SHUTDOWN_STOP_WAIT_MS),
+        jobRunner?.stopAll(STOPPED_BY_BRIDGE_SHUTDOWN, SHUTDOWN_STOP_WAIT_MS),
+      ])
     })
   }
 
@@ -168,7 +173,8 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
       jobManager: runtime.jobManager,
       config: runtime.config,
       taskGraphSyncer: runtime.taskGraphSyncer,
-      ...(runtime.config.runtime.kind === "opencode"
+      ...(runtime.config.runtime.kind === "opencode" ||
+      runtime.config.projects.some((project) => project.runtime?.kind === "opencode")
         ? { abortOpencodeSession: (sessionId: string) => runtime.opencodeClient.abortSession(sessionId) }
         : {}),
     })
@@ -177,10 +183,21 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
     }
     // Awaited: every cleared job is launched (or failed and reported) before
     // the bridge serves, so a new trigger never races a relaunch for a slot.
-    if (runtime.config.runtime.kind === "claude") {
-      await relaunchJobs(reconciled.relaunch, (job) => relaunchClaudeJob(job, appDependencies))
-    } else {
-      await relaunchOpencodeJobs(reconciled.relaunch, { ...appDependencies, reportTerminalJob: runtime.reportTerminalJob })
+    const runnerRelaunch: typeof reconciled.relaunch = []
+    const opencodeRelaunch: typeof reconciled.relaunch = []
+    for (const job of reconciled.relaunch) {
+      const effective = effectiveRuntimeKind(runtime.config, job.trigger.project_dir)
+      if (effective === "claude" || effective === "codex") {
+        runnerRelaunch.push(job)
+      } else {
+        opencodeRelaunch.push(job)
+      }
+    }
+    if (runnerRelaunch.length > 0) {
+      await relaunchJobs(runnerRelaunch, (job) => relaunchClaudeJob(job, appDependencies))
+    }
+    if (opencodeRelaunch.length > 0) {
+      await relaunchOpencodeJobs(opencodeRelaunch, { ...appDependencies, reportTerminalJob: runtime.reportTerminalJob })
     }
     restartReconcile = reconciled
 

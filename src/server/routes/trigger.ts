@@ -1,15 +1,15 @@
 import type { FastifyInstance, FastifyReply } from "fastify"
-import { resolveAcceptJobs, triggerRequestSchema, triggerResponseSchema } from "../../config/schemas.js"
+import { effectiveRuntimeKind, resolveAcceptJobs, triggerRequestSchema, triggerResponseSchema, type EffectiveRuntimeKind } from "../../config/schemas.js"
 import { createAuthProvider } from "../../security/auth-provider.js"
 import { assertProjectAllowed } from "../../security/allowlist.js"
 import { assertSourceAuthorized } from "../../security/source-authorization.js"
 import { approvalRequired, callerClaimsPlanApproval } from "../../planning/approval.js"
-import { authorizeClaudeCapability } from "../../runtime/claude-job-runner.js"
+import { authorizeRuntimeCapability } from "../../runtime/job-runner.js"
 import { requireIdentityGuard } from "../../pairing/verifier.js"
 import { GitRefNotFoundError, resolveConfiguredRepository } from "../../runtime/repo-workspace.js"
 import type { JobCheckout } from "../../jobs/types.js"
 import type { TriggerRequest } from "../../config/types.js"
-import type { AppDependencies } from "../app.js"
+import { activeJobRunner, type AppDependencies } from "../app.js"
 import { atCapacityBody, launchClaudeJob, terminalReporter } from "./claude-dispatch.js"
 import { holdForApproval } from "./approval-hold.js"
 import { dispatchOpencodeJob } from "./opencode-dispatch.js"
@@ -24,9 +24,6 @@ export function registerTriggerRoute(app: FastifyInstance, dependencies: AppDepe
     dependencies.config.security.auth_mode,
     dependencies.bearerToken,
   )
-  // Optional chaining: a hand-built config object (tests, embedders) may predate the field.
-  const runtimeKind = dependencies.config.runtime?.kind ?? "opencode"
-
   // Phase 3 (ADR 0012): node signatures, after the bearer (defence in depth).
   const identity = requireIdentityGuard(dependencies.config.security.request_signing, dependencies.requestIdentity)
 
@@ -74,7 +71,15 @@ export function registerTriggerRoute(app: FastifyInstance, dependencies: AppDepe
       return reply.code(403).send({ error: error instanceof Error ? error.message : "Forbidden" })
     }
 
-    if (runtimeKind === "claude") return await handleClaudeTrigger(trigger, request.body, reply, dependencies)
+    const effectiveRuntime = effectiveRuntimeKind(dependencies.config, trigger.project_dir)
+    const runner = activeJobRunner(dependencies)
+    if (
+      effectiveRuntime === "claude" ||
+      effectiveRuntime === "codex" ||
+      (effectiveRuntime === "opencode" && runner?.supportsRuntime?.("opencode") === true)
+    ) {
+      return await handleRunnerTrigger(effectiveRuntime, trigger, request.body, reply, dependencies)
+    }
 
     if (trigger.repo !== undefined || trigger.ref !== undefined) {
       return reply
@@ -143,36 +148,34 @@ export function registerTriggerRoute(app: FastifyInstance, dependencies: AppDepe
 }
 
 /**
- * `/trigger` for `runtime.kind: "claude"`, after the shared bearer, source and
- * project allowlist checks. OpenCode is never contacted on this path.
- *
- * Order: capability profile -> unsupported features -> concurrency (jobs that
- * run now) -> repository pinning (resolve `repo`@`ref` to a sha, so an
- * operator approves an exact commit, not a moving branch) -> create the job,
- * held as `awaiting_approval` when this node's config requires an operator ->
- * record it in the kernel -> launch, or record the approval request.
+ * `/trigger` for runner-backed runtimes (`claude`, `codex`, or runner-backed
+ * `opencode`), after the shared bearer, source and project allowlist checks.
+ * OpenCode's legacy client is never contacted on this path.
  */
-async function handleClaudeTrigger(
+async function handleRunnerTrigger(
+  effectiveRuntime: EffectiveRuntimeKind,
   trigger: TriggerRequest,
   rawBody: unknown,
   reply: FastifyReply,
   dependencies: AppDependencies,
 ): Promise<FastifyReply> {
-  const decision = authorizeClaudeCapability(dependencies.config, trigger)
+  const decision = authorizeRuntimeCapability(dependencies.config, trigger, effectiveRuntime)
   if (!decision.ok) return reply.code(decision.statusCode).send(decision.body)
 
   const dependencyReferences = trigger.depends_on ?? []
   if (dependencyReferences.length > 0) {
-    // Unblocking a dependent launches it from the OpenCode monitor and the
-    // `/report` route; neither knows the Claude runner yet.
     return reply
       .code(501)
-      .send({ error: "depends_on is not implemented for runtime claude", code: "not_implemented" })
+      .send({ error: `depends_on is not implemented for runtime ${effectiveRuntime}`, code: "not_implemented" })
   }
 
-  const runner = dependencies.claudeJobRunner
-  if (runner === undefined) {
-    return reply.code(503).send({ error: "Claude Code runtime is not available", code: "runtime_unavailable" })
+  const runner = activeJobRunner(dependencies)
+  if (runner === undefined || (runner.supportsRuntime !== undefined && !runner.supportsRuntime(effectiveRuntime))) {
+    const message =
+      effectiveRuntime === "claude"
+        ? "Claude Code runtime is not available"
+        : `${effectiveRuntime} runtime is not available`
+    return reply.code(503).send({ error: message, code: "runtime_unavailable" })
   }
   if (trigger.ref !== undefined && trigger.repo === undefined) {
     return reply.code(400).send({ error: "ref requires repo", code: "ref_requires_repo" })

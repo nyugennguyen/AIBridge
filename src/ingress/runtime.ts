@@ -21,6 +21,7 @@
 import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { loadConfig } from "../config/loader.js"
+import { effectiveRuntimeKind } from "../config/schemas.js"
 import type { BridgeConfig } from "../config/types.js"
 import type { JobRecord } from "../jobs/types.js"
 import { JobManager } from "../jobs/manager.js"
@@ -35,10 +36,17 @@ import { waitForIdle } from "../opencode/monitor.js"
 import { startOpencodeSession } from "../opencode/launch.js"
 import { CallbackReporter } from "../callback/reporter.js"
 import { EgressOutboxStore } from "../callback/egress-outbox.js"
+import { StatusEventPusher } from "../callback/status-event-pusher.js"
 import { FileTaskGraphSyncer } from "../tasks/syncer.js"
 import { createTerminalJobReporter } from "../jobs/report.js"
 import { createProfileRequestSigner } from "../pairing/signer.js"
 import { ClaudeJobRunner, type ClaudeJobRunnerOptions } from "../runtime/claude-job-runner.js"
+import { buildClaudeLaunchProfile, createClaudeDriver } from "../runtime/claude-driver.js"
+import { createCodexDriver } from "../runtime/codex-driver.js"
+import { createOpencodeDriver } from "../runtime/opencode-driver.js"
+import type { CodexRuntimeAdapterOptions } from "../runtime/codex-adapter.js"
+import type { RuntimeDriver, WorkerRuntimeKind } from "../runtime/driver.js"
+import { JobRunner, toOpaqueId } from "../runtime/job-runner.js"
 import { RepoWorkspaceManager } from "../runtime/repo-workspace.js"
 import { FileRuntimeProcessRegistry, RUNTIME_PROCESSES_DIR } from "../runtime/process-registry.js"
 import { terminateOrphanedRuntimeProcesses, type OrphanOutcome } from "../runtime/orphan-processes.js"
@@ -101,6 +109,8 @@ export interface RuntimeOptions {
     readonly egressOutboxStore?: EgressOutboxStore
     /** Adapter overrides for the Claude runner (tests inject a fake `spawn`). */
     readonly claudeAdapterOptions?: ClaudeJobRunnerOptions["adapterOptions"]
+    /** Adapter overrides for the Codex driver (tests inject a fake `spawn`). */
+    readonly codexAdapterOptions?: Omit<CodexRuntimeAdapterOptions, "nodeId" | "installationId" | "projects" | "launchProfile">
     /** Worktree manager override (tests inject one over a fake git runner). */
     readonly repoWorkspaces?: RepoWorkspaceManager
   }
@@ -116,7 +126,9 @@ export interface Runtime {
   readonly egressOutboxStore?: EgressOutboxStore
   /** Present when `runtime.kind` is `claude`: executes `/trigger` jobs on Claude Code. */
   readonly claudeJobRunner?: ClaudeJobRunner
-  /** Present when `runtime.kind` is `claude`: resolves and checks out `repo`@`ref` for jobs. */
+  /** Present when `codex` is configured on the node or any project (3.3.0, ADR 0020). */
+  readonly jobRunner?: JobRunner
+  /** Present when `runtime.kind` is `claude` or `codex`: resolves and checks out `repo`@`ref` for jobs. */
   readonly repoWorkspaces?: RepoWorkspaceManager
   /** Drives one job to a terminal state and delivers its report. */
   readonly monitorSession: (job: JobRecord) => Promise<void>
@@ -137,9 +149,21 @@ export interface Runtime {
 export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
   const config = await loadConfig(options.configPath)
 
-  // A Claude node never constructs (or contacts) an OpenCode client: the
-  // `opencode` block is optional for it and usually absent.
-  const opencodeConfig = config.runtime.kind === "opencode" ? config.opencode : undefined
+  // A Claude or Codex node never constructs (or contacts) an OpenCode client
+  // unless at least one project overrides runtime.kind to "opencode".
+  const usesOpencode =
+    config.runtime.kind === "opencode" || config.projects.some((project) => project.runtime?.kind === "opencode")
+  const hasOpencodeProfiles = Object.values(config.capability_profiles ?? {}).some((profile) => profile.opencode !== undefined)
+  const needsWorkspaces =
+    config.runtime.kind === "claude" ||
+    config.runtime.kind === "codex" ||
+    config.projects.some((project) => project.runtime?.kind === "claude" || project.runtime?.kind === "codex") ||
+    (usesOpencode && hasOpencodeProfiles)
+  const usesClaude =
+    config.runtime.kind === "claude" || config.projects.some((project) => project.runtime?.kind === "claude")
+  const usesCodex =
+    config.runtime.kind === "codex" || config.projects.some((project) => project.runtime?.kind === "codex")
+  const opencodeConfig = usesOpencode ? config.opencode : undefined
   const opencodeClient: OpencodeClient =
     options.deps?.opencodeClient ??
     (opencodeConfig
@@ -169,21 +193,32 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
       redact: (text) => redactSecretsFromText(text, knownSecrets),
     })
     await jobEvents.importAllLegacyFiles()
-    const jobManager = new JobManager(new JsonFileJobStore(join(options.stateDir, "jobs")), {
-      redactError: (text) => redactSecretsFromText(text, knownSecrets),
-      events: jobEvents,
-    })
-    const taskGraphSyncer = new FileTaskGraphSyncer(join(options.stateDir, "tasks.md"))
     const egressOutboxStore =
       options.deps?.egressOutboxStore ??
       new EgressOutboxStore(join(options.stateDir, "egress_outbox.db"))
+    const signer = createProfileRequestSigner({ stateDir: options.stateDir, agentId: config.agent_id })
+    const statusEventPusher = new StatusEventPusher({
+      agentId: config.agent_id,
+      agents: config.agents,
+      outboxStore: egressOutboxStore,
+      bearerToken: options.bearerToken,
+      signer,
+    })
+    const jobManager = new JobManager(new JsonFileJobStore(join(options.stateDir, "jobs")), {
+      redactError: (text) => redactSecretsFromText(text, knownSecrets),
+      events: jobEvents,
+      onStatusEvent: async (job, event) => {
+        await statusEventPusher.push(job, event)
+      },
+    })
+    const taskGraphSyncer = new FileTaskGraphSyncer(join(options.stateDir, "tasks.md"))
     const callbackReporter = new CallbackReporter({
       attempts: config.timeouts.callback_retry_attempts,
       baseDelayMs: 250,
       agents: config.agents,
       outboxStore: egressOutboxStore,
       // Phase 3: reports are signed with this node's key when it has one.
-      signer: createProfileRequestSigner({ stateDir: options.stateDir, agentId: config.agent_id }),
+      signer,
     })
     const reportTerminalJob = createTerminalJobReporter({
       jobManager,
@@ -205,15 +240,16 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
 
     // Per-job worktrees under `<state>/repos` and `<state>/worktrees` (Phase 5).
     // Nothing runs yet, so every worktree on disk was left by a previous process.
-    const repoWorkspaces =
-      config.runtime.kind === "claude"
-        ? (options.deps?.repoWorkspaces ?? new RepoWorkspaceManager({ stateDir: options.stateDir }))
-        : undefined
+    const repoWorkspaces = needsWorkspaces
+      ? (options.deps?.repoWorkspaces ?? new RepoWorkspaceManager({ stateDir: options.stateDir }))
+      : undefined
     if (repoWorkspaces !== undefined) await repoWorkspaces.sweepStale().catch(() => undefined)
 
-    const claudeJobRunner =
-      config.runtime.kind === "claude"
-        ? new ClaudeJobRunner({
+    const runnerKnownSecrets = [options.bearerToken, options.operatorToken].filter(
+      (value): value is string => typeof value === "string" && value.length > 0,
+    )
+    const claudeJobRunner = usesClaude
+      ? new ClaudeJobRunner({
             config,
             jobManager,
             taskGraphSyncer,
@@ -222,9 +258,7 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
             processTracker: processRegistry,
             ...(repoWorkspaces !== undefined ? { workspaces: repoWorkspaces } : {}),
             // Redacted from script output tails, should a script echo them.
-            knownSecrets: [options.bearerToken, options.operatorToken].filter(
-              (value): value is string => typeof value === "string" && value.length > 0,
-            ),
+            knownSecrets: runnerKnownSecrets,
             adapterOptions: {
               // The adapter's sanitizer forwards PATH, HOME and the Claude
               // provider credentials (ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN)
@@ -234,6 +268,61 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
             },
           })
         : undefined
+
+    const needsJobRunner = usesCodex || (usesOpencode && hasOpencodeProfiles)
+    const jobRunner = needsJobRunner
+      ? (() => {
+          const nodeId = toOpaqueId(config.agent_id, "node")
+          const drivers: Partial<Record<WorkerRuntimeKind, RuntimeDriver>> = {}
+          if (usesCodex) {
+            drivers.codex = createCodexDriver({
+              config,
+              nodeId,
+              processTracker: processRegistry,
+              adapterOptions: {
+                env: options.environment,
+                ...options.deps?.codexAdapterOptions,
+              },
+            })
+          }
+          if (usesOpencode && hasOpencodeProfiles) {
+            drivers.opencode = createOpencodeDriver({ client: opencodeClient })
+          }
+          if (usesClaude) {
+            drivers.claude = createClaudeDriver({
+              config,
+              nodeId,
+              processTracker: processRegistry,
+              pollIntervalMs: 1_000,
+              adapterOptions: {
+                env: options.environment,
+                ...options.deps?.claudeAdapterOptions,
+              },
+              launchProfileFor: (request) => {
+                const capability = request.dispatchEnvelope.requestedCapabilities[0]
+                const name = Object.keys(config.capability_profiles ?? {}).find(
+                  (candidate) => toOpaqueId(candidate, "capability") === capability,
+                )
+                if (name === undefined) throw new Error("The dispatch names no configured capability profile.")
+                return buildClaudeLaunchProfile(config, name)
+              },
+            })
+          }
+          return new JobRunner({
+            config,
+            jobManager,
+            taskGraphSyncer,
+            reportTerminalJob,
+            events: jobEvents,
+            processTracker: processRegistry,
+            drivers,
+            resolveRuntime: (job) => effectiveRuntimeKind(config, job.trigger.project_dir),
+            ...(repoWorkspaces !== undefined ? { workspaces: repoWorkspaces } : {}),
+            scriptEnv: options.environment,
+            knownSecrets: runnerKnownSecrets,
+          })
+        })()
+      : undefined
 
     // OpenCode jobs whose session monitor is running in this process. The
     // periodic sweep skips them: `waitForIdle` enforces their deadline itself.
@@ -297,7 +386,9 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
       }
     }
     const isJobActive = (jobId: string): boolean =>
-      monitoredJobs.has(jobId) || (claudeJobRunner?.activeJobIds().includes(jobId) ?? false)
+      monitoredJobs.has(jobId) ||
+      (claudeJobRunner?.activeJobIds().includes(jobId) ?? false) ||
+      (jobRunner?.isActive(jobId) ?? false)
 
     return {
       config,
@@ -308,6 +399,7 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
       eventStore,
       egressOutboxStore,
       ...(claudeJobRunner ? { claudeJobRunner } : {}),
+      ...(jobRunner ? { jobRunner } : {}),
       ...(repoWorkspaces ? { repoWorkspaces } : {}),
       monitorSession,
       reportTerminalJob,

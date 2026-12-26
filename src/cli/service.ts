@@ -26,7 +26,7 @@ export interface ProfileRunInfo {
   readonly profile: string
   readonly role: "worker" | "orchestrator" | "both"
   readonly acceptJobs: boolean
-  readonly runtimeKind: "opencode" | "claude"
+  readonly runtimeKind: "opencode" | "claude" | "codex"
   readonly ingressMode: DaemonIngressMode
   readonly bridgeHost: string
   readonly bridgePort: number
@@ -62,7 +62,9 @@ export async function loadProfileRunInfo(
     accept_jobs: typeof config.accept_jobs === "boolean" ? config.accept_jobs : undefined,
     role,
   })
-  const runtimeKind = (config.runtime as { kind?: unknown } | undefined)?.kind === "claude" ? "claude" : "opencode"
+  const rawRuntime = (config.runtime as { kind?: unknown } | undefined)?.kind
+  const runtimeKind: "opencode" | "claude" | "codex" =
+    rawRuntime === "claude" || rawRuntime === "codex" ? rawRuntime : "opencode"
   const host = typeof bridge.host === "string" && bridge.host !== "" ? bridge.host : "127.0.0.1"
   const port = typeof bridge.port === "number" ? bridge.port : 8787
   return {

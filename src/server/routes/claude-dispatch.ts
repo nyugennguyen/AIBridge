@@ -6,35 +6,35 @@ import { LaunchRefusedError } from "../../jobs/manager.js"
 import { notRelaunchedError } from "../../jobs/reconcile.js"
 import { createTerminalJobReporter } from "../../jobs/report.js"
 import type { JobRecord } from "../../jobs/types.js"
-import { ClaudeLaunchError, RunnerAtCapacityError, type ClaudeJobLaunch } from "../../runtime/claude-job-runner.js"
-import type { AppDependencies } from "../app.js"
+import { JobLaunchError, RunnerAtCapacityError } from "../../runtime/job-runner.js"
+import { activeJobRunner, type AppDependencies, type AppJobRunnerLaunch } from "../app.js"
 
 export type ClaudeLaunchOutcome =
-  | { readonly ok: true; readonly launch: ClaudeJobLaunch }
+  | { readonly ok: true; readonly launch: AppJobRunnerLaunch }
   | { readonly ok: false; readonly statusCode: 409 | 429 | 500 | 503; readonly body: { readonly error: string; readonly code?: string } }
 
 /**
- * Starts the job on the Claude runner, syncs the task graph and hands it to
+ * Starts the job on the active runner, syncs the task graph and hands it to
  * the runner's monitor. On failure the job is marked failed; `reportFailure`
  * also delivers its report (the approve path: the original caller is waiting
  * for a callback, not for this HTTP response). A failure after the launch
- * marker is always reported, by the runner (`ClaudeLaunchError`).
+ * marker is always reported, by the runner (`JobLaunchError`).
  */
 export async function launchClaudeJob(
   job: JobRecord,
   dependencies: AppDependencies,
   options: { readonly reportFailure: boolean },
 ): Promise<ClaudeLaunchOutcome> {
-  const runner = dependencies.claudeJobRunner
+  const runner = activeJobRunner(dependencies)
   if (runner === undefined) {
     return { ok: false, statusCode: 503, body: { error: "Claude Code runtime is not available", code: "runtime_unavailable" } }
   }
-  let launch: ClaudeJobLaunch
+  let launch: AppJobRunnerLaunch
   try {
     launch = await runner.start(job)
   } catch (error) {
     // Past the marker the runner already failed and reported the job.
-    if (error instanceof ClaudeLaunchError) {
+    if (error instanceof JobLaunchError) {
       return { ok: false, statusCode: 500, body: { error: error.message, code: error.code } }
     }
     // The marker was refused (not `accepted`, already launched or launching):
@@ -69,7 +69,7 @@ export async function launchClaudeJob(
  * it never started) and the requester decides whether to dispatch it again.
  */
 export async function relaunchClaudeJob(job: JobRecord, dependencies: AppDependencies): Promise<void> {
-  if (dependencies.claudeJobRunner?.hasCapacity?.() === false) {
+  if (activeJobRunner(dependencies)?.hasCapacity?.() === false) {
     const failed = await dependencies.jobManager
       .markFailed(job.id, notRelaunchedError("no free slot (limits.max_concurrent_jobs)"))
       .catch(() => undefined)

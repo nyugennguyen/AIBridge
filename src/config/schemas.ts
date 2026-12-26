@@ -1,3 +1,4 @@
+import { resolve } from "node:path"
 import { z } from "zod"
 import { jobIdSchema } from "../jobs/job-id.js"
 
@@ -59,11 +60,21 @@ export const projectOrchestratorSchema = z.object({
   kind: orchestratorKindSchema,
 })
 
+/** Which agent runtime executes `/trigger` jobs on this node. */
+export const bridgeRuntimeKindSchema = z.enum(["opencode", "claude", "codex"])
+
+export const projectRuntimeSchema = z.object({
+  kind: bridgeRuntimeKindSchema,
+  executable: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+})
+
 export const projectConfigSchema = z.object({
   id: z.string().min(1),
   path: z.string().min(1),
   capabilities: z.array(z.string().min(1)),
   orchestrator: projectOrchestratorSchema.optional(),
+  runtime: projectRuntimeSchema.optional(),
 })
 
 /**
@@ -72,9 +83,6 @@ export const projectConfigSchema = z.object({
  * written before the field existed keeps its meaning (a worker).
  */
 export const nodeRoleSchema = z.enum(["worker", "orchestrator", "both"])
-
-/** Which agent runtime executes `/trigger` jobs on this node. */
-export const bridgeRuntimeKindSchema = z.enum(["opencode", "claude"])
 
 export const runtimeConfigSchema = z.object({
   kind: bridgeRuntimeKindSchema,
@@ -171,12 +179,24 @@ export type CapabilityRuntimeAuthResult =
  * require an explicit section for `runtimeKind` (legacy top-level `allow`/`deny`/
  * `max_turns` count as `claude` ONLY, never `codex` or `opencode`).
  */
+export function effectiveRuntimeKind(
+  config: {
+    readonly runtime?: { readonly kind?: EffectiveRuntimeKind }
+    readonly projects?: readonly { readonly path: string; readonly runtime?: { readonly kind?: EffectiveRuntimeKind } }[]
+  },
+  projectDir: string,
+): EffectiveRuntimeKind {
+  const requested = resolve(projectDir)
+  const project = config.projects?.find((candidate) => resolve(candidate.path) === requested)
+  return project?.runtime?.kind ?? config.runtime?.kind ?? "opencode"
+}
+
 export function authorizeCapabilityForRuntime(
   profiles: Readonly<Record<string, z.infer<typeof capabilityProfileSchema>>> | undefined,
   capability: string,
   runtimeKind: EffectiveRuntimeKind,
 ): CapabilityRuntimeAuthResult {
-  const profile = profiles?.[capability]
+  const profile = profiles !== undefined && Object.hasOwn(profiles, capability) ? profiles[capability] : undefined
   if (profile === undefined) {
     return {
       ok: false,
@@ -315,11 +335,13 @@ export const bridgeConfigSchema = z.object({
   }),
 }).superRefine((config, ctx) => {
   const acceptsJobs = resolveAcceptJobs(config)
-  if (acceptsJobs && config.runtime.kind === "opencode" && config.opencode === undefined) {
+  const usesOpencode =
+    config.runtime.kind === "opencode" || config.projects.some((project) => project.runtime?.kind === "opencode")
+  if (acceptsJobs && usesOpencode && config.opencode === undefined) {
     ctx.addIssue({
       code: "custom",
       path: ["opencode"],
-      message: 'The "opencode" block is required when runtime.kind is "opencode" (the default). Add it, or set runtime.kind to "claude".',
+      message: 'The "opencode" block is required when runtime.kind is "opencode" (the default) or a project overrides runtime.kind to "opencode". Add it, or set runtime.kind to "claude" or "codex".',
     })
   }
   if (!acceptsJobs && config.bridge.ingress_mode === "router") {
@@ -329,13 +351,20 @@ export const bridgeConfigSchema = z.object({
       message: 'accept_jobs: false is only supported with bridge.ingress_mode "engine".',
     })
   }
-  if (config.runtime.kind === "claude" && config.bridge.ingress_mode === "router") {
+  if (config.runtime.kind !== "opencode" && config.bridge.ingress_mode === "router") {
     // The router's drain loop (src/ingress/drainer.ts) still launches OpenCode
     // only; accepting this combination would admit work that can never run.
     ctx.addIssue({
       code: "custom",
       path: ["bridge", "ingress_mode"],
-      message: 'runtime.kind "claude" is only supported with bridge.ingress_mode "engine".',
+      message: `runtime.kind "${config.runtime.kind}" is only supported with bridge.ingress_mode "engine".`,
+    })
+  }
+  if (config.bridge.ingress_mode === "router" && config.projects.some((project) => project.runtime !== undefined)) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["bridge", "ingress_mode"],
+      message: 'projects[].runtime overrides are only supported with bridge.ingress_mode "engine".',
     })
   }
   const requestSigning = config.security.request_signing ?? "off"

@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto"
 import type { RemoteDependency, TriggerRequest } from "../config/types.js"
 import type { JobCheckout, JobRecord, JobStatus, PongInfo, RemoteDependencyReport, RuntimeJobResult } from "./types.js"
 import type { JobStore } from "./store.js"
-import { appendJobEvent, type JobEventLog } from "./events.js"
+import { appendJobEvent, type JobEvent, type JobEventLog } from "./events.js"
+import { PING_CAPABILITY } from "./ping.js"
 
 const TERMINAL_STATUSES: JobStatus[] = ["completed", "failed", "timed_out", "callback_failed"]
 
@@ -72,6 +73,11 @@ export interface JobManagerOptions {
    * saved; a failed append never fails the transition.
    */
   readonly events?: JobEventLog
+  /**
+   * Optional advisory hook invoked after a `status` event is durably committed
+   * to `events` (used by `StatusEventPusher` to enqueue signed pushes, ADR 0018).
+   */
+  readonly onStatusEvent?: (job: JobRecord, event: JobEvent) => Promise<void> | void
 }
 
 type TransitionGuard = (current: JobRecord) => boolean
@@ -108,6 +114,7 @@ export class JobManager {
   private readonly jobLocks = new Map<string, Promise<unknown>>()
   private readonly redactError: (text: string) => string
   private readonly events: JobEventLog | undefined
+  private readonly onStatusEvent: ((job: JobRecord, event: JobEvent) => Promise<void> | void) | undefined
 
   constructor(
     private readonly store: JobStore,
@@ -115,6 +122,7 @@ export class JobManager {
   ) {
     this.redactError = options.redactError ?? ((text) => text)
     this.events = options.events
+    this.onStatusEvent = options.onStatusEvent
   }
 
   /** The event log this manager writes status events to, if any (`GET /jobs/:id/events` reads it). */
@@ -146,7 +154,8 @@ export class JobManager {
     // `create` checks and reserves the id atomically (two concurrent creates of
     // one id, or of ids differing only in case: exactly one succeeds).
     await (this.store.create !== undefined ? this.store.create(job) : this.store.save(job))
-    await appendJobEvent(this.events, id, { type: "status", data: { status: job.status } })
+    const stored = await appendJobEvent(this.events, id, { type: "status", data: { status: job.status } })
+    this.notifyStatusEvent(job, stored)
     return job
   }
 
@@ -524,12 +533,22 @@ export class JobManager {
     await this.store.save(next)
     if (status !== current.status) {
       const terminal = TERMINAL_STATUSES.includes(status)
-      await appendJobEvent(this.events, next.id, {
+      const stored = await appendJobEvent(this.events, next.id, {
         type: "status",
         data: { status, from: current.status, ...(terminal && next.error !== undefined ? { error: next.error } : {}) },
       })
+      this.notifyStatusEvent(next, stored)
     }
     return next
+  }
+
+  private notifyStatusEvent(job: JobRecord, event: JobEvent | undefined): void {
+    if (event === undefined || this.onStatusEvent === undefined || job.trigger.capability === PING_CAPABILITY) return
+    try {
+      void Promise.resolve(this.onStatusEvent(job, event)).catch(() => undefined)
+    } catch {
+      /* status push is advisory; never fail the job transition */
+    }
   }
 
   private async withJobLock<T>(id: string, work: () => Promise<T>): Promise<T> {

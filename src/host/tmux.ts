@@ -20,11 +20,13 @@ export interface TmuxProfile {
    * behaviour. A Claude profile starts only the bridge window: there is no
    * `opencode serve` to supervise.
    */
-  readonly runtimeKind?: "opencode" | "claude"
+  readonly runtimeKind?: "opencode" | "claude" | "codex"
 }
 
 /** Provider credentials the Claude Code child needs; forwarded to the bridge window via env, never argv. */
 const CLAUDE_PROVIDER_ENV_KEYS = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"] as const
+/** Provider credentials the Codex child needs; forwarded to the bridge window via env, never argv. */
+const CODEX_PROVIDER_ENV_KEYS = ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME"] as const
 
 export interface TmuxDeps {
   readonly processRunner: ProcessRunner
@@ -87,12 +89,17 @@ function buildOpencodeEnv(
 
 function buildBridgeEnv(
   env: Record<string, string | undefined>,
-  runtimeKind: "opencode" | "claude" = "opencode",
+  runtimeKind: "opencode" | "claude" | "codex" = "opencode",
 ): Record<string, string> {
   const result: Record<string, string> = {}
 
   if (runtimeKind === "claude") {
     for (const key of CLAUDE_PROVIDER_ENV_KEYS) {
+      const value = env[key]
+      if (value !== undefined) result[key] = value
+    }
+  } else if (runtimeKind === "codex") {
+    for (const key of CODEX_PROVIDER_ENV_KEYS) {
       const value = env[key]
       if (value !== undefined) result[key] = value
     }
@@ -142,13 +149,13 @@ export async function startProfile(
     }
   }
 
-  if (profile.runtimeKind === "claude") {
+  if (profile.runtimeKind === "claude" || profile.runtimeKind === "codex") {
     // No `opencode` window: the bridge is the session's only window, and it
-    // spawns Claude Code per job.
+    // spawns the CLI per job.
     const bridgeResult = await deps.processRunner.exec(
       ["tmux", "new-session", "-d", "-s", profile.sessionName, "-n", "bridge",
         "aibr", "serve", "--profile", profile.name, ...remainOnExit(`${profile.sessionName}:bridge`)],
-      { env: buildBridgeEnv(deps.env, "claude") },
+      { env: buildBridgeEnv(deps.env, profile.runtimeKind) },
     )
     if (bridgeResult.exitCode !== 0) {
       return { kind: "tmux_error", sessionName: profile.sessionName, stderr: bridgeResult.stderr }

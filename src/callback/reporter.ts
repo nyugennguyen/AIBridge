@@ -156,6 +156,7 @@ export class CallbackReporter {
         ...(this.options.signer ? { signer: this.options.signer } : {}),
         ...this.timeoutOption(),
         nowMs,
+        ...(row.outbox_id.startsWith("job-event:") ? { treat404AsTerminal: true } : {}),
       })
       const after = this.options.outboxStore.get(row.outbox_id)
       if (after?.status === "delivered") {

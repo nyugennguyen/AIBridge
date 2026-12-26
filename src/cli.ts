@@ -421,9 +421,9 @@ const COMMAND_HELP: Readonly<Record<string, readonly string[]>> = {
     `${PROG} plugin — manage the AIBridge plugin for Claude Code or Antigravity`,
     "",
     "Usage:",
-    `  ${PROG} plugin install <claude|antigravity>   [--scope user|project|local] [--marketplace bundled|github]`,
-    `  ${PROG} plugin uninstall <claude|antigravity> [--scope user|project|local]`,
-    `  ${PROG} plugin status <claude|antigravity>`,
+    `  ${PROG} plugin install <claude|antigravity|codex|opencode>   [--scope user|project|local] [--marketplace bundled|github]`,
+    `  ${PROG} plugin uninstall <claude|antigravity|codex|opencode> [--scope user|project|local]`,
+    `  ${PROG} plugin status <claude|antigravity|codex|opencode>`,
     "",
     "Uses the official `claude plugin` or `agy plugin` CLI; never edits ~/.claude or ~/.gemini files directly.",
     "Antigravity uses --scope user and the bundled plugin directory (`plugins/antigravity/aibridge`).",
@@ -1303,8 +1303,9 @@ async function createRealDeps(): Promise<CliDeps> {
       // A Claude profile has no `opencode` block (it is optional in the schema
       // for runtime.kind "claude"), so neither the port nor the window exist.
       const opencode = config.opencode as Record<string, unknown> | undefined
-      const runtimeKind: "opencode" | "claude" =
-        (config.runtime as { kind?: unknown } | undefined)?.kind === "claude" ? "claude" : "opencode"
+      const rawRuntime = (config.runtime as { kind?: unknown } | undefined)?.kind
+      const runtimeKind: "opencode" | "claude" | "codex" =
+        rawRuntime === "claude" || rawRuntime === "codex" ? rawRuntime : "opencode"
       let ocPassword = process.env.OPENCODE_SERVER_PASSWORD
       if (!ocPassword) {
         try {
@@ -1483,7 +1484,8 @@ async function createRealDeps(): Promise<CliDeps> {
       const paths = resolveProfilePaths(profile)
       const config = (await readConfig(`${paths.configDir}/config.json`).catch(() => null)) as Record<string, unknown> | null
       const bridge = (config?.bridge ?? {}) as Record<string, unknown>
-      const runtimeKind = (config?.runtime as { kind?: unknown } | undefined)?.kind === "claude" ? "Claude Code" : "OpenCode"
+      const rawRuntime = (config?.runtime as { kind?: unknown } | undefined)?.kind
+      const runtimeKind = rawRuntime === "claude" ? "Claude Code" : rawRuntime === "codex" ? "Codex" : "OpenCode"
       const summary = [
         "Configuration summary:",
         `  Agent ID: ${String(config?.agent_id ?? profile)}`,

@@ -39,7 +39,7 @@ export interface HealthResponse {
   /** OpenCode reachability. Present on OpenCode nodes only. */
   readonly opencode?: boolean
   /** The executing runtime. Present on non-OpenCode nodes only, so an OpenCode node's body is unchanged. */
-  readonly runtime?: "claude"
+  readonly runtime?: "claude" | "codex"
   readonly agent_id: string
   readonly capabilities: readonly string[]
 }
@@ -109,11 +109,12 @@ export function registerHealthRoute(app: FastifyInstance, dependencies: AppDepen
         capabilities: [],
       }
     }
-    if (dependencies.config.runtime?.kind === "claude") {
+    const kind = dependencies.config.runtime?.kind
+    if (kind === "claude" || kind === "codex") {
       return {
         ok: true,
         accept_jobs: true,
-        runtime: "claude",
+        runtime: kind,
         agent_id: dependencies.config.agent_id,
         capabilities: acceptedCapabilities(dependencies.config),
       }

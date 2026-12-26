@@ -1,15 +1,19 @@
 /**
- * `aibr plugin install|uninstall|status <claude|antigravity> [flags]`
+ * `aibr plugin install|uninstall|status <claude|antigravity|codex|opencode> [flags]`
  *
- * Drives the `claude plugin ...` or `agy plugin ...` CLI through an injectable
- * ProcessRunner. Never reads or writes ~/.claude* or ~/.gemini* files itself.
+ * Drives the `claude plugin ...`, `agy plugin ...`, `codex mcp ...`, or
+ * `opencode mcp ...` CLI through an injectable ProcessRunner. Never reads or
+ * writes ~/.claude* or ~/.gemini* files itself; installs the single-source
+ * dispatch SKILL.md for Codex and OpenCode.
  *
  * Registration in src/cli.ts (done by the coordinator):
- *   aibr plugin <install|uninstall|status> <claude|antigravity> [flags]
+ *   aibr plugin <install|uninstall|status> <claude|antigravity|codex|opencode> [flags]
  *     -> process.exitCode = await runPluginCommand(args)   // args after "plugin"
  */
 import { existsSync } from "node:fs"
-import { basename, dirname, resolve } from "node:path"
+import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { homedir } from "node:os"
+import { basename, dirname, isAbsolute, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { BunProcessRunner } from "../host/runtime.js"
 import type { ProcessRunner } from "../host/types.js"
@@ -20,8 +24,9 @@ export const MARKETPLACE_NAME = "aibridge"
 export const PLUGIN_ID = `${PLUGIN_NAME}@${MARKETPLACE_NAME}`
 export const GITHUB_MARKETPLACE_SOURCE = "nyugennguyen/AIBridge"
 export const ANTIGRAVITY_PLUGIN_REL_PATH = "plugins/antigravity/aibridge"
+export const DISPATCH_SKILL_REL_PATH = "plugins/aibridge/skills/aibridge-dispatch/SKILL.md"
 
-export type PluginTarget = "claude" | "antigravity"
+export type PluginTarget = "claude" | "antigravity" | "codex" | "opencode"
 
 export const EXIT_OK = 0
 export const EXIT_FAILURE = 1
@@ -36,8 +41,20 @@ export interface PluginCommandDeps {
   /** Root of the installed package (the bundled marketplace directory). */
   readonly packageRoot: string
   readonly version: string
+  /** Resolved absolute path to the `aibr` entrypoint (used by Codex/OpenCode MCP registration). */
+  readonly aibrExecutable?: string
+  /** Home directory for user-scope skill/config paths (injectable for tests). */
+  readonly homeDir?: string
+  /** Working directory for project-scope skill/config paths (injectable for tests). */
+  readonly cwd?: string
   /** Interactive yes/no; only used by --deny-secrets. Absent means "no". */
   readonly confirm?: (message: string) => Promise<boolean>
+}
+
+export function resolveAibrExecutable(packageRoot: string): string {
+  const argv1 = process.argv[1]
+  if (typeof argv1 === "string" && isAbsolute(argv1) && existsSync(argv1)) return argv1
+  return resolve(packageRoot, "dist/cli.js")
 }
 
 /** Package root: the first ancestor of this module that has a package.json. */
@@ -88,10 +105,10 @@ interface ParsedArgs {
 function parseArgs(args: readonly string[]): ParsedArgs | string {
   const [action, target, ...rest] = args
   if (action !== "install" && action !== "uninstall" && action !== "status") {
-    return "Usage: aibr plugin <install|uninstall|status> <claude|antigravity> [--scope user|project|local] [--marketplace bundled|github] [--deny-secrets]"
+    return "Usage: aibr plugin <install|uninstall|status> <claude|antigravity|codex|opencode> [--scope user|project|local] [--marketplace bundled|github] [--deny-secrets]"
   }
-  if (target !== "claude" && target !== "antigravity") {
-    return `Unsupported plugin target "${target ?? ""}". Supported targets: claude, antigravity.`
+  if (target !== "claude" && target !== "antigravity" && target !== "codex" && target !== "opencode") {
+    return `Unsupported plugin target "${target ?? ""}". Supported targets: claude, antigravity, codex, opencode.`
   }
   let scope: Scope = "user"
   let scopeExplicit = false
@@ -124,6 +141,17 @@ function parseArgs(args: readonly string[]): ParsedArgs | string {
     }
     if (marketplaceExplicit && marketplace !== "bundled") {
       return "Antigravity plugin install only supports --marketplace bundled (installs from the bundled plugin directory)."
+    }
+    if (denySecrets) {
+      return "--deny-secrets is only supported for the \"claude\" target."
+    }
+  }
+  if (target === "codex" || target === "opencode") {
+    if (scopeExplicit && scope === "local") {
+      return `${target} plugin install supports --scope user or --scope project (not local).`
+    }
+    if (marketplaceExplicit && marketplace !== "bundled") {
+      return `${target} plugin install only supports --marketplace bundled.`
     }
     if (denySecrets) {
       return "--deny-secrets is only supported for the \"claude\" target."
@@ -202,7 +230,7 @@ interface PluginTargetAdapter {
   preflight(deps: PluginCommandDeps, parsed: ParsedArgs): Promise<number | null>
   install(deps: PluginCommandDeps, parsed: ParsedArgs): Promise<number>
   uninstall(deps: PluginCommandDeps, parsed: ParsedArgs): Promise<number>
-  status(deps: PluginCommandDeps): Promise<number>
+  status(deps: PluginCommandDeps, parsed: ParsedArgs): Promise<number>
 }
 
 const claudeAdapter: PluginTargetAdapter = {
@@ -301,9 +329,155 @@ const antigravityAdapter: PluginTargetAdapter = {
   },
 }
 
+async function installDispatchSkill(deps: PluginCommandDeps, targetDir: string): Promise<void> {
+  const src = resolve(deps.packageRoot, DISPATCH_SKILL_REL_PATH)
+  if (!existsSync(src)) return
+  await mkdir(targetDir, { recursive: true })
+  await copyFile(src, resolve(targetDir, "SKILL.md"))
+}
+
+function codexSkillDir(deps: PluginCommandDeps, scope: Scope): string {
+  const base = scope === "project" ? (deps.cwd ?? process.cwd()) : (deps.homeDir ?? homedir())
+  return resolve(base, ".agents/skills/aibridge-dispatch")
+}
+
+function opencodeSkillDir(deps: PluginCommandDeps, scope: Scope): string {
+  const base = scope === "project" ? (deps.cwd ?? process.cwd()) : (deps.homeDir ?? homedir())
+  return scope === "project"
+    ? resolve(base, ".opencode/skills/aibridge-dispatch")
+    : resolve(base, ".config/opencode/skills/aibridge-dispatch")
+}
+
+function opencodeConfigPath(deps: PluginCommandDeps, scope: Scope): string {
+  return scope === "project"
+    ? resolve(deps.cwd ?? process.cwd(), "opencode.json")
+    : resolve(deps.homeDir ?? homedir(), ".config/opencode/opencode.json")
+}
+
+const codexAdapter: PluginTargetAdapter = {
+  async preflight(deps) {
+    const version = await deps.runner.exec(["codex", "--version"], { timeoutMs: 15_000 })
+    if (version.exitCode !== 0) {
+      deps.stderr("Codex CLI (`codex`) was not found on PATH. Install it first: https://github.com/openai/codex\n")
+      return EXIT_CLAUDE_MISSING
+    }
+    return null
+  },
+
+  async install(deps, parsed) {
+    const aibrBin = deps.aibrExecutable ?? resolveAibrExecutable(deps.packageRoot)
+    const addArgs = ["codex", "mcp", "add", PLUGIN_NAME, "--", aibrBin, "mcp", "serve"]
+    let res = await deps.runner.exec(addArgs, { timeoutMs: 60_000 })
+    if (res.exitCode !== 0 && /already|exists/i.test(`${res.stderr}\n${res.stdout}`)) {
+      deps.stdout(`${PLUGIN_NAME} MCP server is already configured in Codex; refreshing it.\n`)
+      const removed = await deps.runner.exec(["codex", "mcp", "remove", PLUGIN_NAME], { timeoutMs: 60_000 })
+      if (removed.exitCode !== 0) return failure(deps, "codex mcp remove", removed)
+      res = await deps.runner.exec(addArgs, { timeoutMs: 60_000 })
+    }
+    if (res.exitCode !== 0) return failure(deps, "codex mcp add", res)
+    await installDispatchSkill(deps, codexSkillDir(deps, parsed.scope))
+    deps.stdout(`Installed ${PLUGIN_NAME} MCP server and dispatch skill for Codex (${parsed.scope} scope).\n`)
+    return EXIT_OK
+  },
+
+  async uninstall(deps, parsed) {
+    const res = await deps.runner.exec(["codex", "mcp", "remove", PLUGIN_NAME], { timeoutMs: 60_000 })
+    if (res.exitCode !== 0 && !/not found|does not exist|no mcp server/i.test(`${res.stderr}\n${res.stdout}`)) {
+      return failure(deps, "codex mcp remove", res)
+    }
+    await rm(codexSkillDir(deps, parsed.scope), { recursive: true, force: true })
+    deps.stdout(`Uninstalled ${PLUGIN_NAME} from Codex (${parsed.scope} scope).\n`)
+    return EXIT_OK
+  },
+
+  async status(deps, parsed) {
+    const res = await deps.runner.exec(["codex", "mcp", "get", PLUGIN_NAME], { timeoutMs: 30_000 })
+    const mcpInstalled = res.exitCode === 0
+    const skillInstalled = existsSync(resolve(codexSkillDir(deps, parsed.scope), "SKILL.md"))
+    if (!mcpInstalled && !skillInstalled) {
+      deps.stdout(`${PLUGIN_NAME}: not installed\n`)
+      return EXIT_OK
+    }
+    deps.stdout(
+      `${PLUGIN_NAME}: ${mcpInstalled ? "installed" : "mcp missing"}, skill ${skillInstalled ? "installed" : "missing"} (${parsed.scope} scope)\n`,
+    )
+    return EXIT_OK
+  },
+}
+
+const opencodeAdapter: PluginTargetAdapter = {
+  async preflight(deps) {
+    const version = await deps.runner.exec(["opencode", "--version"], { timeoutMs: 15_000 })
+    if (version.exitCode !== 0) {
+      deps.stderr("OpenCode CLI (`opencode`) was not found on PATH. Install it first: https://opencode.ai\n")
+      return EXIT_CLAUDE_MISSING
+    }
+    return null
+  },
+
+  async install(deps, parsed) {
+    const aibrBin = deps.aibrExecutable ?? resolveAibrExecutable(deps.packageRoot)
+    const addArgs = [
+      "opencode",
+      "mcp",
+      "add",
+      ...(parsed.scope === "user" ? ["--global"] : []),
+      PLUGIN_NAME,
+      "--",
+      aibrBin,
+      "mcp",
+      "serve",
+    ]
+    const res = await deps.runner.exec(addArgs, { timeoutMs: 60_000 })
+    if (res.exitCode !== 0 && !/already|exists/i.test(`${res.stderr}\n${res.stdout}`)) {
+      return failure(deps, "opencode mcp add", res)
+    }
+    await installDispatchSkill(deps, opencodeSkillDir(deps, parsed.scope))
+    deps.stdout(`Installed ${PLUGIN_NAME} MCP server and dispatch skill for OpenCode (${parsed.scope} scope).\n`)
+    return EXIT_OK
+  },
+
+  async uninstall(deps, parsed) {
+    const cfgPath = opencodeConfigPath(deps, parsed.scope)
+    if (existsSync(cfgPath)) {
+      try {
+        const parsedJson = JSON.parse(await readFile(cfgPath, "utf8")) as Record<string, unknown>
+        const mcp = parsedJson.mcp
+        if (mcp && typeof mcp === "object" && !Array.isArray(mcp) && Object.hasOwn(mcp, PLUGIN_NAME)) {
+          delete (mcp as Record<string, unknown>)[PLUGIN_NAME]
+          await writeFile(cfgPath, `${JSON.stringify(parsedJson, null, 2)}\n`, "utf8")
+        }
+      } catch (error) {
+        deps.stderr(`Failed to update ${cfgPath}: ${error instanceof Error ? error.message : String(error)}\n`)
+        return EXIT_FAILURE
+      }
+    }
+    await rm(opencodeSkillDir(deps, parsed.scope), { recursive: true, force: true })
+    deps.stdout(`Uninstalled ${PLUGIN_NAME} from OpenCode (${parsed.scope} scope).\n`)
+    return EXIT_OK
+  },
+
+  async status(deps, parsed) {
+    const list = await deps.runner.exec(["opencode", "mcp", "list"], { timeoutMs: 30_000 })
+    if (list.exitCode !== 0) return failure(deps, "opencode mcp list", list)
+    const mcpInstalled = new RegExp(`\\b${PLUGIN_NAME}\\b`).test(list.stdout)
+    const skillInstalled = existsSync(resolve(opencodeSkillDir(deps, parsed.scope), "SKILL.md"))
+    if (!mcpInstalled && !skillInstalled) {
+      deps.stdout(`${PLUGIN_NAME}: not installed\n`)
+      return EXIT_OK
+    }
+    deps.stdout(
+      `${PLUGIN_NAME}: ${mcpInstalled ? "installed" : "mcp missing"}, skill ${skillInstalled ? "installed" : "missing"} (${parsed.scope} scope)\n`,
+    )
+    return EXIT_OK
+  },
+}
+
 const ADAPTERS: Record<PluginTarget, PluginTargetAdapter> = {
   claude: claudeAdapter,
   antigravity: antigravityAdapter,
+  codex: codexAdapter,
+  opencode: opencodeAdapter,
 }
 
 export async function runPluginCommand(args: readonly string[], deps: PluginCommandDeps = defaultPluginDeps()): Promise<number> {
@@ -316,7 +490,7 @@ export async function runPluginCommand(args: readonly string[], deps: PluginComm
   const preflightError = await adapter.preflight(deps, parsed)
   if (preflightError !== null) return preflightError
 
-  if (parsed.action === "status") return adapter.status(deps)
+  if (parsed.action === "status") return adapter.status(deps, parsed)
   if (parsed.action === "uninstall") return adapter.uninstall(deps, parsed)
   return adapter.install(deps, parsed)
 }

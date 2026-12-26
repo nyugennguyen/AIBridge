@@ -15,6 +15,7 @@
  * warnings: worth knowing, not failures.
  */
 import { resolveProfilePaths } from "../host/paths.js"
+import { isTailscaleOrLoopbackHost } from "../security/bind-policy.js"
 import type { VerifyCheck, VerifyReport } from "./verify.js"
 import type { ProfileStatus, StatusFacts } from "./service.js"
 import { decideStatus, healthUrl } from "./service.js"
@@ -55,6 +56,8 @@ export interface DoctorConfigFacts {
   readonly role: "worker" | "orchestrator" | "both"
   readonly acceptJobs?: boolean
   readonly hasLegacyRole?: boolean
+  readonly bridgeHost?: string
+  readonly requestSigning?: "off" | "optional" | "required"
   readonly runtime: string | null
   readonly agentId: string
   readonly agents: readonly { readonly id: string; readonly url: string }[]
@@ -247,6 +250,24 @@ export async function buildDoctorReport(
       message: `Config uses deprecated "role" ("${config.role}"); replace it with "accept_jobs": ${acceptsJobs}`,
       fix: `Set "accept_jobs": ${acceptsJobs} and remove "role" from profile "${profile}" config.json (or re-run aibr setup --profile ${profile})`,
     })
+  }
+  if (!acceptsJobs) {
+    if (config.bridgeHost !== undefined && !isTailscaleOrLoopbackHost(config.bridgeHost)) {
+      lines.push({
+        section: "node",
+        status: "fail",
+        message: `accept_jobs: false bridge binds to "${config.bridgeHost}", which is outside Tailscale/loopback`,
+        fix: `aibr setup --profile ${profile}   # bind bridge.host to a Tailscale IP or 127.0.0.1`,
+      })
+    }
+    if (config.requestSigning !== undefined && config.requestSigning !== "required") {
+      lines.push({
+        section: "node",
+        status: "warn",
+        message: `accept_jobs: false node has security.request_signing="${config.requestSigning}"; "required" is recommended`,
+        fix: `Set "security.request_signing": "required" in profile "${profile}" config.json`,
+      })
+    }
   }
 
   // 2. bridge: whichever of the service and tmux runs it, and /health (every node runs aibr serve, ADR 0015).

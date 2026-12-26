@@ -181,11 +181,11 @@ check("ISO-8601 timestamps round-trip through TEXT comparison unchanged", () => 
 
 // --- Store level ------------------------------------------------------------
 
-check("migrations reach v2 and expose every required object", () => {
+check("migrations reach v3 and expose every required object", () => {
   const path = `/tmp/aibridge-parity-store-${resolved}-${process.pid}.db`
   const store = new SqliteEventStore(createSqliteDriver({ path, backend: resolved }))
   try {
-    assertEqual(getSchemaVersion(store.driver), 2, "schema version")
+    assertEqual(getSchemaVersion(store.driver), 3, "schema version")
     const names = store.driver
       .all<{ name: string }>("SELECT name FROM sqlite_master")
       .map((r) => r.name)
@@ -196,6 +196,9 @@ check("migrations reach v2 and expose every required object", () => {
       "idx_outbox_destination",
       "idx_outbox_command_destination",
       "idx_command_receipts_fingerprint",
+      "job_event_streams",
+      "job_events",
+      "idx_job_events_occurred",
     ]) {
       assert(names.includes(required), `missing ${required}`)
     }
@@ -296,7 +299,7 @@ check("re-running migrations on an already-migrated file is a no-op", () => {
   try {
     const result = runMigrations(store.driver)
     assertEqual(result.appliedCount, 0, "appliedCount")
-    assertEqual(result.currentVersion, 2, "currentVersion")
+    assertEqual(result.currentVersion, 3, "currentVersion")
   } finally {
     store.close()
   }

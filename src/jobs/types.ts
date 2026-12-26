@@ -19,7 +19,7 @@ export interface JobRecord {
   status: JobStatus
   opencodeSessionId?: string
   /** Runtime that executes this job; absent on records written before runtimes were selectable (OpenCode). */
-  runtime?: "opencode" | "claude"
+  runtime?: "opencode" | "claude" | "codex"
   /** The runtime's own session id for non-OpenCode runtimes (Claude Code's session UUID). */
   runtimeSessionId?: string
   /** What the runtime reported when the job reached a terminal state; carried into the report callback. */

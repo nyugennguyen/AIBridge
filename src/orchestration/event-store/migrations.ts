@@ -3,9 +3,11 @@ import {
   CURRENT_DATABASE_VERSION,
   DISPATCH_ENVELOPE_TOMBSTONE_SQL,
   INITIAL_SCHEMA_SQL,
+  JOB_EVENTS_SCHEMA_SQL,
   OUTBOX_LEASE_COLUMNS_SQL,
   RECEIPT_FINGERPRINT_VERSION_COLUMN_SQL,
   REQUIRED_V2_OBJECTS,
+  REQUIRED_V3_OBJECTS,
   SCHEMA_MIGRATIONS_TABLE_SQL,
 } from "./schema.js"
 import {
@@ -98,6 +100,16 @@ export const MIGRATIONS: readonly Migration[] = [
       driver.exec(DISPATCH_ENVELOPE_TOMBSTONE_SQL)
     },
   },
+  {
+    // Rollback boundary for v3: additive only (two new tables and one index).
+    // No v1/v2 table or row is modified.
+    version: 3,
+    name: "job_events_tables",
+    destructive: false,
+    up(driver: SqliteDriver): void {
+      driver.exec(JOB_EVENTS_SCHEMA_SQL)
+    },
+  },
 ]
 
 export function ensureMigrationsTable(driver: SqliteDriver): void {
@@ -149,8 +161,9 @@ export function assertSchemaObjectsPresent(
   expectedVersion: number = CURRENT_DATABASE_VERSION
 ): void {
   if (expectedVersion < 2) return
+  const required = expectedVersion >= 3 ? [...REQUIRED_V2_OBJECTS, ...REQUIRED_V3_OBJECTS] : REQUIRED_V2_OBJECTS
   const missing: { type: string, name: string }[] = []
-  for (const object of REQUIRED_V2_OBJECTS) {
+  for (const object of required) {
     const row = driver.get<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type = ? AND name = ?",
       object.type,

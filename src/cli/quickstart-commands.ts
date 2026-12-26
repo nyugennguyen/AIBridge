@@ -208,6 +208,8 @@ export async function defaultDoctor(argv: readonly string[], host: QuickstartHos
             role: parsed.data.role,
             acceptJobs,
             hasLegacyRole,
+            bridgeHost: parsed.data.bridge.host,
+            requestSigning: parsed.data.security.request_signing ?? "off",
             runtime: acceptJobs ? parsed.data.runtime.kind : null,
             agentId: parsed.data.agent_id,
             agents: parsed.data.agents.map((a) => ({ id: a.id, url: a.url })),

@@ -186,4 +186,39 @@ describe("FileDispatchLedger", () => {
     expect(await corruptLedger.list()).toEqual([])
     expect(corruptWarnings.length).toBe(1)
   })
+
+  it("refreshes from disk so separate instances (aibr mcp and aibr serve) stay in sync", async () => {
+    const dir = makeStateDir()
+    const mcpLedger = new FileDispatchLedger(dir)
+    const serveLedger = new FileDispatchLedger(dir)
+
+    await mcpLedger.recordDispatch({
+      job_id: "j1",
+      peer: "w1",
+      project: "/app",
+      capability: "testing",
+      orchestrator_session_id: "s1",
+      at: "2026-12-26T10:00:00.000Z",
+    })
+    await serveLedger.applyReport({
+      job_id: "j1",
+      peer: "w1",
+      status: "completed",
+      summary: "done",
+      findings: [],
+      artifacts: [],
+      started_at: "2026-12-26T10:00:00.000Z",
+      completed_at: "2026-12-26T10:01:00.000Z",
+    })
+
+    const observed = await mcpLedger.get("j1")
+    expect(observed?.last_status).toBe("completed")
+    expect(observed?.last_report?.summary).toBe("done")
+    expect(observed?.project).toBe("/app")
+    expect(observed?.orchestrator_session_id).toBe("s1")
+    expect(observed?.read).toBe(false)
+
+    expect(await mcpLedger.markRead("j1")).toBe(true)
+    expect((await serveLedger.get("j1"))?.read).toBe(true)
+  })
 })

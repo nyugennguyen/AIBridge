@@ -138,6 +138,7 @@ async function startIngressWorkerHoldingLock(
       observer: options.ingressObserver,
     })
   } catch (error) {
+    runtime.eventStore?.close()
     throw new Error(
       `Cannot open the admission store at ${storePath}: ` +
         `${error instanceof Error ? error.message : String(error)}. ` +
@@ -186,6 +187,7 @@ async function startIngressWorkerHoldingLock(
     stop = () => {
       stopSweep()
       drainer.stop()
+      runtime.eventStore?.close()
       lock.release()
       resolve()
     }

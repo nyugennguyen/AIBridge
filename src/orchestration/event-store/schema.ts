@@ -9,7 +9,7 @@
  * shape change is therefore answered by a RECORD version bump, never by a
  * migration here, and the two constants must not be conflated.
  */
-export const CURRENT_DATABASE_VERSION = 2
+export const CURRENT_DATABASE_VERSION = 3
 
 export const SCHEMA_MIGRATIONS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -188,6 +188,57 @@ export const REQUIRED_V2_OBJECTS: readonly { type: string, name: string }[] = [
   { type: "index", name: "idx_outbox_command_destination" },
   { type: "index", name: "idx_command_receipts_fingerprint" },
 ]
+
+/**
+ * v3 — additive only (ADR 0018). Adds per-job event storage tables behind
+ * `JobEventLog` without touching any v1/v2 table or row.
+ */
+export const JOB_EVENTS_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS job_event_streams (
+  job_id         TEXT PRIMARY KEY,
+  last_seq       INTEGER NOT NULL DEFAULT 0,
+  total_bytes    INTEGER NOT NULL DEFAULT 0,
+  closed         INTEGER NOT NULL DEFAULT 0,
+  imported_jsonl INTEGER NOT NULL DEFAULT 0,
+  updated_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS job_events (
+  job_id      TEXT NOT NULL,
+  seq         INTEGER NOT NULL,
+  type        TEXT NOT NULL,
+  occurred_at TEXT NOT NULL,
+  data_json   TEXT NOT NULL,
+  byte_size   INTEGER NOT NULL,
+  PRIMARY KEY (job_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_job_events_occurred ON job_events(occurred_at);
+`
+
+export const REQUIRED_V3_OBJECTS: readonly { type: string, name: string }[] = [
+  { type: "table", name: "job_event_streams" },
+  { type: "table", name: "job_events" },
+  { type: "index", name: "idx_job_events_occurred" },
+]
+
+export interface JobEventStreamRow {
+  job_id: string
+  last_seq: number
+  total_bytes: number
+  closed: number
+  imported_jsonl: number
+  updated_at: string
+}
+
+export interface JobEventRow {
+  job_id: string
+  seq: number
+  type: string
+  occurred_at: string
+  data_json: string
+  byte_size: number
+}
 
 export interface SchemaMigrationRow {
   version: number

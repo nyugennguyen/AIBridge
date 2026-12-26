@@ -36,6 +36,21 @@ export function registerReportRoute(app: FastifyInstance, dependencies: AppDepen
     )
     if (!source) return reply.code(403).send({ error: `Source ${report.source_agent_id} is not authorized` })
 
+    // Persist report durably in requester's dispatch ledger BEFORE 202 (ADR 0018, §3.3 inv 4).
+    if (dependencies.dispatchLedger !== undefined) {
+      await dependencies.dispatchLedger.applyReport({
+        job_id: report.job_id,
+        peer: report.source_agent_id,
+        status: report.status,
+        summary: report.summary,
+        findings: report.findings,
+        artifacts: report.artifacts,
+        started_at: report.started_at,
+        completed_at: report.completed_at,
+        ...(report.sha !== undefined ? { sha: report.sha } : {}),
+      })
+    }
+
     let outcome: DependentsOutcome
     let failure: RemoteReportApplyError | undefined
     try {

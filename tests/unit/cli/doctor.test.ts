@@ -189,7 +189,16 @@ describe("buildDoctorReport", () => {
   })
 
   it("checks bridge status and fails an orchestrator with no peers, with the join command", async () => {
-    const d = deps({ cfg: config({ role: "orchestrator", acceptJobs: false, hasLegacyRole: true, runtime: null }) })
+    const d = deps({
+      cfg: config({
+        role: "orchestrator",
+        acceptJobs: false,
+        hasLegacyRole: true,
+        bridgeHost: "0.0.0.0",
+        requestSigning: "off",
+        runtime: null,
+      }),
+    })
     let statusAsked = false
     const report = await buildDoctorReport("dev", {
       ...d,
@@ -202,6 +211,10 @@ describe("buildDoctorReport", () => {
     assertEveryFailHasFix(report)
     const deprecated = report.lines.find((l) => l.section === "node" && l.message.includes('deprecated "role"'))
     expect(deprecated).toMatchObject({ status: "warn" })
+    const unsafeBind = report.lines.find((l) => l.section === "node" && l.message.includes("outside Tailscale/loopback"))
+    expect(unsafeBind).toMatchObject({ status: "fail" })
+    const signingWarn = report.lines.find((l) => l.section === "node" && l.message.includes('request_signing="off"'))
+    expect(signingWarn).toMatchObject({ status: "warn" })
     const peers = report.lines.find((l) => l.section === "peers")
     expect(peers).toMatchObject({ status: "fail", fix: expect.stringContaining("aibr enroll join <code> --profile dev") })
   })

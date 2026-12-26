@@ -10,7 +10,8 @@ import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import type { BridgeConfig } from "../../src/config/types.js"
 import { CANCELLED_BY_REQUESTER } from "../../src/jobs/cancel.js"
-import { InMemoryJobEventLog, jobEventsFileName } from "../../src/jobs/events.js"
+import { existsSync } from "node:fs"
+import { InMemoryJobEventLog } from "../../src/jobs/events.js"
 import { JobManager } from "../../src/jobs/manager.js"
 import { JsonFileJobStore } from "../../src/jobs/store.js"
 import type { JobRecord } from "../../src/jobs/types.js"
@@ -213,7 +214,7 @@ describe("trigger -> events -> cancel (OpenCode runtime)", () => {
 })
 
 describe("startBridge wiring", () => {
-  it("writes each job's events to <state>/jobs/<sha256(id)>.events.jsonl and serves them", async () => {
+  it("writes each job's events to <state>/events.sqlite and serves them", async () => {
     const directory = await mkdtemp(join(tmpdir(), "aibr-job-api-bridge-"))
     const stateDir = join(directory, "state")
     const configPath = join(directory, "config.json")
@@ -229,7 +230,8 @@ describe("startBridge wiring", () => {
     try {
       const triggered = await bridge.app.inject({ method: "POST", url: "/trigger", headers: { authorization: "Bearer secret" }, payload: validTrigger() })
       expect(triggered.statusCode).toBe(202)
-      expect((await readdir(join(stateDir, "jobs"))).sort()).toEqual([jobEventsFileName("job_1"), "job_1.json"].sort())
+      expect(existsSync(join(stateDir, "events.sqlite"))).toBe(true)
+      expect((await readdir(join(stateDir, "jobs"))).sort()).toEqual(["job_1.json"])
       const events = await bridge.app.inject({ method: "GET", url: "/jobs/job_1/events", headers: { authorization: "Bearer operator-secret" } })
       expect(events.statusCode).toBe(200)
       expect(events.json().events.map((event: { data: { status: string } }) => event.data.status)).toEqual(["accepted", "session_created", "running"])

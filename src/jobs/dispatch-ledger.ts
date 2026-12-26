@@ -150,8 +150,7 @@ export class FileDispatchLedger implements DispatchLedger {
   private readonly fs: LedgerFs
   private readonly entries = new Map<string, DispatchLedgerEntry>()
   private importedLegacy = false
-  private loaded = false
-  private loadPromise: Promise<void> | undefined
+  private legacyChecked = false
   private writeChain: Promise<void> = Promise.resolve()
 
   constructor(private readonly stateDir: string, options: FileDispatchLedgerOptions = {}) {
@@ -173,13 +172,16 @@ export class FileDispatchLedger implements DispatchLedger {
   }
 
   async importLegacyMcpJobs(): Promise<number> {
-    await this.ensureLoaded()
-    return this.enqueue(() => this.runLegacyImport())
+    return this.enqueue(async () => {
+      await this.syncFromDisk(false)
+      this.legacyChecked = true
+      return this.runLegacyImport()
+    })
   }
 
   async recordDispatch(input: RecordDispatchInput): Promise<DispatchLedgerEntry> {
-    await this.ensureLoaded()
     return this.enqueue(async () => {
+      await this.syncFromDisk()
       const at = input.at ?? this.now()
       const entry: DispatchLedgerEntry = {
         job_id: input.job_id,
@@ -199,27 +201,31 @@ export class FileDispatchLedger implements DispatchLedger {
   }
 
   async get(jobId: string): Promise<DispatchLedgerEntry | undefined> {
-    await this.ensureLoaded()
-    return this.entries.get(jobId)
+    return this.enqueue(async () => {
+      await this.syncFromDisk()
+      return this.entries.get(jobId)
+    })
   }
 
   async list(filter: DispatchLedgerFilter = {}): Promise<DispatchLedgerEntry[]> {
-    await this.ensureLoaded()
-    let items = [...this.entries.values()]
-    if (filter.peer !== undefined) items = items.filter((e) => e.peer === filter.peer)
-    if (filter.unreadOnly) items = items.filter((e) => !e.read)
-    if (filter.status !== undefined) items = items.filter((e) => e.last_status === filter.status)
-    if (filter.orchestratorSessionId !== undefined) {
-      items = items.filter((e) => e.orchestrator_session_id === filter.orchestratorSessionId)
-    }
-    items.sort((a, b) => b.updated_at.localeCompare(a.updated_at))
-    if (filter.limit !== undefined && filter.limit >= 0) items = items.slice(0, filter.limit)
-    return items
+    return this.enqueue(async () => {
+      await this.syncFromDisk()
+      let items = [...this.entries.values()]
+      if (filter.peer !== undefined) items = items.filter((e) => e.peer === filter.peer)
+      if (filter.unreadOnly) items = items.filter((e) => !e.read)
+      if (filter.status !== undefined) items = items.filter((e) => e.last_status === filter.status)
+      if (filter.orchestratorSessionId !== undefined) {
+        items = items.filter((e) => e.orchestrator_session_id === filter.orchestratorSessionId)
+      }
+      items.sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+      if (filter.limit !== undefined && filter.limit >= 0) items = items.slice(0, filter.limit)
+      return items
+    })
   }
 
   async applyEvent(input: ApplyEventInput): Promise<{ readonly applied: boolean; readonly entry?: DispatchLedgerEntry }> {
-    await this.ensureLoaded()
     return this.enqueue(async () => {
+      await this.syncFromDisk()
       const existing = this.entries.get(input.job_id)
       if (existing === undefined) return { applied: false }
       if (input.seq > 0 && input.seq <= existing.last_event_seq) {
@@ -244,8 +250,8 @@ export class FileDispatchLedger implements DispatchLedger {
   }
 
   async applyReport(input: ApplyReportInput): Promise<DispatchLedgerEntry> {
-    await this.ensureLoaded()
     return this.enqueue(async () => {
+      await this.syncFromDisk()
       const at = input.completed_at || this.now()
       const report = sanitizeReport(input)
       const existing = this.entries.get(input.job_id)
@@ -267,8 +273,8 @@ export class FileDispatchLedger implements DispatchLedger {
   }
 
   async markRead(jobId: string): Promise<boolean> {
-    await this.ensureLoaded()
     return this.enqueue(async () => {
+      await this.syncFromDisk()
       const existing = this.entries.get(jobId)
       if (existing === undefined) return false
       if (existing.read) return true
@@ -278,8 +284,8 @@ export class FileDispatchLedger implements DispatchLedger {
   }
 
   async markWorkerLost(jobId: string, at?: string): Promise<DispatchLedgerEntry | undefined> {
-    await this.ensureLoaded()
     return this.enqueue(async () => {
+      await this.syncFromDisk()
       const existing = this.entries.get(jobId)
       if (existing === undefined) return undefined
       if (TERMINAL_STATUSES.has(existing.last_status)) return existing
@@ -295,31 +301,25 @@ export class FileDispatchLedger implements DispatchLedger {
     })
   }
 
-  private async ensureLoaded(): Promise<void> {
-    if (this.loaded) return
-    if (this.loadPromise === undefined) {
-      this.loadPromise = this.loadFromDisk()
-    }
-    await this.loadPromise
-  }
-
-  private async loadFromDisk(): Promise<void> {
+  private async syncFromDisk(runLegacy = true): Promise<void> {
     try {
       const raw = await this.fs.readFile(this.filePath, "utf8")
       const parsed = dispatchLedgerFileSchema.safeParse(JSON.parse(raw))
       if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? "invalid ledger schema")
+      this.entries.clear()
       this.importedLegacy = parsed.data.imported_legacy === true
       for (const entry of parsed.data.entries) this.entries.set(entry.job_id, entry)
     } catch (error) {
+      this.entries.clear()
       if (!isEnoent(error)) {
         const reason = error instanceof Error ? error.message : String(error)
         this.onUnreadable(this.filePath, reason)
         await this.fs.rename(this.filePath, `${this.filePath}.unreadable`).catch(() => undefined)
       }
     }
-    this.loaded = true
-    if (!this.importedLegacy) {
-      await this.enqueue(() => this.runLegacyImport())
+    if (runLegacy && !this.importedLegacy && !this.legacyChecked) {
+      this.legacyChecked = true
+      await this.runLegacyImport()
     }
   }
 

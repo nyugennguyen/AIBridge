@@ -53,10 +53,17 @@ export const agentConfigSchema = z.object({
   capabilities: z.array(z.string().min(1)),
 })
 
+export const orchestratorKindSchema = z.enum(["claude", "antigravity", "codex", "opencode"])
+
+export const projectOrchestratorSchema = z.object({
+  kind: orchestratorKindSchema,
+})
+
 export const projectConfigSchema = z.object({
   id: z.string().min(1),
   path: z.string().min(1),
   capabilities: z.array(z.string().min(1)),
+  orchestrator: projectOrchestratorSchema.optional(),
 })
 
 /**
@@ -91,6 +98,32 @@ export const CAPABILITY_PROFILE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,12
  * `src/runtime/claude-job-runner.ts` (`CLAUDE_SAFETY_FLOOR_DENY`) is unioned
  * into every profile's deny list in code, so no profile can remove it.
  */
+export const claudeCapabilitySectionSchema = z.object({
+  allow: z.array(z.string().min(1)).optional(),
+  deny: z.array(z.string().min(1)).optional(),
+  max_turns: z.number().int().positive().optional(),
+  permission_mode: z.enum(["dontAsk", "acceptEdits", "plan"]).optional(),
+})
+
+export const codexCapabilitySectionSchema = z.object({
+  sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]),
+  approvals_reviewer: z.enum(["user", "auto-review"]).optional(),
+  approve_for_me: z.boolean().optional(),
+})
+
+export const opencodePermissionRuleSchema = z.object({
+  permission: z.string().min(1),
+  pattern: z.string().min(1),
+  action: z.enum(["allow", "ask", "deny"]),
+})
+
+export const opencodeCapabilitySectionSchema = z.object({
+  agent: z.string().min(1).optional(),
+  allow_tools: z.array(z.string().min(1)).optional(),
+  deny_tools: z.array(z.string().min(1)).optional(),
+  permissions: z.array(opencodePermissionRuleSchema).optional(),
+})
+
 export const capabilityProfileSchema = z.object({
   allow: z.array(z.string().min(1)).optional(),
   deny: z.array(z.string().min(1)).optional(),
@@ -104,18 +137,74 @@ export const capabilityProfileSchema = z.object({
    */
   requires_approval: z.boolean().default(false),
   /**
-   * Deterministic script run INSTEAD of Claude Code (no LLM). A path relative
+   * Deterministic script run INSTEAD of the LLM runtime. A path relative
    * to the job's working directory that must resolve inside it; executed
    * directly (no shell), with a sanitized environment and the profile timeout.
    */
   script: z.string().min(1).optional(),
-  /** Scripts run before the main step (Claude or `script`); same rules as `script`. */
+  /** Scripts run before the main step (LLM or `script`); same rules as `script`. */
   pre: z.array(z.string().min(1)).optional(),
   /** Scripts run after a main step that completed; same rules as `script`. */
   post: z.array(z.string().min(1)).optional(),
   model: z.string().min(1).optional(),
   append_system_prompt: z.string().min(1).optional(),
+  /** Explicit per-runtime sections (ADR 0020). */
+  claude: claudeCapabilitySectionSchema.optional(),
+  codex: codexCapabilitySectionSchema.optional(),
+  opencode: opencodeCapabilitySectionSchema.optional(),
 })
+
+export type EffectiveRuntimeKind = "claude" | "codex" | "opencode"
+
+export type CapabilityRuntimeAuthResult =
+  | { readonly ok: true; readonly profile: z.infer<typeof capabilityProfileSchema> }
+  | {
+      readonly ok: false
+      readonly status: 403
+      readonly code: "capability_profile_missing" | "capability_runtime_unsupported"
+      readonly error: string
+    }
+
+/**
+ * Fail-closed capability authorization for an effective worker runtime (ADR 0020).
+ * Deterministic `script`-only capabilities run on any runtime; LLM capabilities
+ * require an explicit section for `runtimeKind` (legacy top-level `allow`/`deny`/
+ * `max_turns` count as `claude` ONLY, never `codex` or `opencode`).
+ */
+export function authorizeCapabilityForRuntime(
+  profiles: Readonly<Record<string, z.infer<typeof capabilityProfileSchema>>> | undefined,
+  capability: string,
+  runtimeKind: EffectiveRuntimeKind,
+): CapabilityRuntimeAuthResult {
+  const profile = profiles?.[capability]
+  if (profile === undefined) {
+    return {
+      ok: false,
+      status: 403,
+      code: "capability_profile_missing",
+      error: `Unknown capability profile "${capability}".`,
+    }
+  }
+  if (profile.script !== undefined) return { ok: true, profile }
+  if (runtimeKind === "claude") {
+    const hasClaude =
+      profile.claude !== undefined ||
+      profile.allow !== undefined ||
+      profile.deny !== undefined ||
+      profile.max_turns !== undefined
+    if (hasClaude) return { ok: true, profile }
+  } else if (runtimeKind === "codex" && profile.codex !== undefined) {
+    return { ok: true, profile }
+  } else if (runtimeKind === "opencode" && profile.opencode !== undefined) {
+    return { ok: true, profile }
+  }
+  return {
+    ok: false,
+    status: 403,
+    code: "capability_runtime_unsupported",
+    error: `Capability "${capability}" has no "${runtimeKind}" section; refusing to run unrestricted (ADR 0020).`,
+  }
+}
 
 export const claudeSettingSourceSchema = z.enum(["user", "project", "local"])
 

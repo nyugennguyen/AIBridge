@@ -21,9 +21,11 @@ describe("Database integrity check (M8.2, used by the diagnostics bundle)", () =
       expect(report.status).toBe("healthy")
       expect(report.pragmaResult).toBe("ok")
       expect(report.errors).toHaveLength(0)
-      expect(report.userVersion).toBe(2)
+      expect(report.userVersion).toBe(3)
       expect(report.tables).toContain("run_streams")
       expect(report.tables).toContain("run_events")
+      expect(report.tables).toContain("job_event_streams")
+      expect(report.tables).toContain("job_events")
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }

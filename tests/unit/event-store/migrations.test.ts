@@ -14,6 +14,7 @@ import {
   INITIAL_SCHEMA_SQL,
   MIGRATIONS,
   REQUIRED_V2_OBJECTS,
+  REQUIRED_V3_OBJECTS,
   SCHEMA_MIGRATIONS_TABLE_SQL,
 } from "../../../src/orchestration/event-store/index.js"
 import {
@@ -267,8 +268,8 @@ describeEachBackend("Migration v1 -> v2", (backend: Backend) => {
     expect(getSchemaVersion(driver)).toBe(1)
 
     const result = runMigrations(driver)
-    expect(result.appliedCount).toBe(1)
-    expect(result.currentVersion).toBe(2)
+    expect(result.appliedCount).toBe(2)
+    expect(result.currentVersion).toBe(3)
 
     const receipt = driver.get<any>("SELECT * FROM command_receipts WHERE command_id = 'cmd-v1'")
     expect(receipt).toBeDefined()
@@ -289,7 +290,7 @@ describeEachBackend("Migration v1 -> v2", (backend: Backend) => {
     runMigrations(driver)
     const second = runMigrations(driver)
     expect(second.appliedCount).toBe(0)
-    expect(second.currentVersion).toBe(2)
+    expect(second.currentVersion).toBe(3)
   })
 
   it("creates every required v2 object", () => {
@@ -310,8 +311,34 @@ describeEachBackend("Migration v1 -> v2", (backend: Backend) => {
     const rows = driver.all<{ version: number, name: string }>(
       "SELECT version, name FROM schema_migrations ORDER BY version"
     )
-    expect(rows.map((r) => r.version)).toEqual([1, 2])
+    expect(rows.map((r) => r.version)).toEqual([1, 2, 3])
     expect(rows[1].name).toBe(MIGRATIONS[1].name)
+    expect(rows[2].name).toBe(MIGRATIONS[2].name)
+  })
+
+  it("creates every required v3 object and fails closed if any is missing", () => {
+    runMigrations(driver)
+    for (const object of REQUIRED_V3_OBJECTS) {
+      const row = driver.get<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = ? AND name = ?",
+        object.type,
+        object.name
+      )
+      expect(row, `${object.type} ${object.name}`).toBeDefined()
+    }
+    driver.exec("DROP INDEX idx_job_events_occurred")
+    expect(() => new SqliteEventStore(driver)).toThrow(IncompleteSchemaError)
+    driver.exec("DROP TABLE job_events")
+    try {
+      new SqliteEventStore(driver)
+      throw new Error("expected IncompleteSchemaError")
+    } catch (err: any) {
+      expect(err).toBeInstanceOf(IncompleteSchemaError)
+      expect(err.missingObjects).toEqual([
+        { type: "table", name: "job_events" },
+        { type: "index", name: "idx_job_events_occurred" },
+      ])
+    }
   })
 
   it("fails closed on a v1 database that is missing a v2 object", () => {
@@ -338,7 +365,7 @@ describeEachBackend("Migration v1 -> v2", (backend: Backend) => {
     } catch (err: any) {
       expect(err.code).toBe("schema.incomplete_migration_history")
       expect(err.missingVersions).toEqual([1])
-      expect(err.dbVersion).toBe(2)
+      expect(err.dbVersion).toBe(3)
     }
   })
 

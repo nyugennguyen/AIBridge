@@ -195,7 +195,7 @@ export class JobManager {
    */
   async attachRuntimeSession(
     id: string,
-    runtime: "claude",
+    runtime: "claude" | "codex" | "opencode",
     runtimeSessionId: string,
     now = new Date().toISOString(),
   ): Promise<JobRecord> {

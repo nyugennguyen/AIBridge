@@ -297,9 +297,9 @@ describe("B8: duplicate-command idempotency across transport-envelope fields", (
     legacyDriver.close()
   })
 
-  it("current schema version is 2", () => {
-    expect(CURRENT_DATABASE_VERSION).toBe(2)
+  it("current schema version is 3", () => {
+    expect(CURRENT_DATABASE_VERSION).toBe(3)
     const row = driver.get<{ max_version: number }>("SELECT MAX(version) as max_version FROM schema_migrations")
-    expect(row?.max_version).toBe(2)
+    expect(row?.max_version).toBe(3)
   })
 })

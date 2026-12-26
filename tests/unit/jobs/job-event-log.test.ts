@@ -1,19 +1,44 @@
+import { existsSync } from "node:fs"
 import { mkdtemp, readdir, readFile, writeFile, appendFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it } from "vitest"
 import { FileJobEventLog, InMemoryJobEventLog, jobEventsFileName } from "../../../src/jobs/events.js"
+import { SqliteJobEventLog } from "../../../src/jobs/sqlite-event-log.js"
+import { SqliteEventStore } from "../../../src/orchestration/event-store/index.js"
 import { JobManager } from "../../../src/jobs/manager.js"
 import { JsonFileJobStore } from "../../../src/jobs/store.js"
 import type { TriggerRequest } from "../../../src/config/types.js"
 import { validTrigger } from "../../integration/fixtures.js"
 import { describeJobEventLogContract } from "./job-event-log-contract.js"
 
+const openStores: SqliteEventStore[] = []
+afterEach(() => {
+  while (openStores.length > 0) {
+    try {
+      openStores.pop()!.close()
+    } catch {
+      // already closed
+    }
+  }
+})
+
 describeJobEventLogContract("InMemoryJobEventLog", async (options) => ({ log: new InMemoryJobEventLog(options) }))
 
 describeJobEventLogContract("FileJobEventLog", async (options) => {
   const directory = await mkdtemp(join(tmpdir(), "aibr-job-events-"))
   return { log: new FileJobEventLog(directory, options), reopen: () => new FileJobEventLog(directory, options) }
+})
+
+describeJobEventLogContract("SqliteJobEventLog", async (options) => {
+  const directory = await mkdtemp(join(tmpdir(), "aibr-job-events-sqlite-"))
+  const dbPath = join(directory, "events.sqlite")
+  const open = () => {
+    const store = SqliteEventStore.open({ path: dbPath })
+    openStores.push(store)
+    return new SqliteJobEventLog(store, options)
+  }
+  return { log: open(), reopen: open }
 })
 
 describe("FileJobEventLog on disk", () => {
@@ -195,5 +220,64 @@ describe("JobManager status events", () => {
     const manager = new JobManager(new JsonFileJobStore(await mkdtemp(join(tmpdir(), "aibr-status-events-"))), { events: broken })
     await manager.createJob(validTrigger({ job_id: "job_1" }) as TriggerRequest)
     expect((await manager.markCompleted("job_1")).status).toBe("completed")
+  })
+})
+
+describe("SqliteJobEventLog legacy *.events.jsonl import", () => {
+  it("imports existing FileJobEventLog files on startup, renames them to .imported, and is idempotent", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "aibr-sqlite-import-"))
+    const jobsDir = join(dir, "jobs")
+    const legacy = new FileJobEventLog(jobsDir)
+    await legacy.append("job_1", { type: "status", data: { status: "accepted" } })
+    await legacy.append("job_1", { type: "tool", data: { detail: "Tool call: Read" } })
+    await legacy.append("job_2", { type: "status", data: { status: "running" } })
+    await legacy.append("job_2", { type: "result", data: { summary: "ok" } })
+
+    const dbPath = join(dir, "events.sqlite")
+    const store = SqliteEventStore.open({ path: dbPath })
+    openStores.push(store)
+    const log = new SqliteJobEventLog(store, { legacyJobsDir: jobsDir })
+
+    const firstCount = await log.importAllLegacyFiles()
+    expect(firstCount).toBe(4)
+    expect(existsSync(legacy.pathFor("job_1"))).toBe(false)
+    expect(existsSync(`${legacy.pathFor("job_1")}.imported`)).toBe(true)
+    expect(existsSync(`${legacy.pathFor("job_2")}.imported`)).toBe(true)
+
+    const page1 = await log.read("job_1", 0, 10)
+    expect(page1.events.map((e) => [e.seq, e.type, e.data])).toEqual([
+      [1, "status", { status: "accepted" }],
+      [2, "tool", { detail: "Tool call: Read" }],
+    ])
+    expect((await log.append("job_1", { type: "message", data: { detail: "after import" } }))?.seq).toBe(3)
+    expect(await log.importAllLegacyFiles()).toBe(0)
+
+    store.close()
+    const reopenedStore = SqliteEventStore.open({ path: dbPath })
+    openStores.push(reopenedStore)
+    const reopenedLog = new SqliteJobEventLog(reopenedStore, { legacyJobsDir: jobsDir })
+    const afterRestart = await reopenedLog.read("job_1", 0, 10)
+    expect(afterRestart.events.map((e) => e.seq)).toEqual([1, 2, 3])
+    expect(afterRestart.next).toBe(3)
+    expect((await reopenedLog.read("job_1", 1, 1)).events.map((e) => e.seq)).toEqual([2])
+  })
+
+  it("lazily imports a single legacy file on read, skips partial and foreign lines, and renames to .imported", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "aibr-sqlite-lazy-"))
+    const jobsDir = join(dir, "jobs")
+    const legacy = new FileJobEventLog(jobsDir)
+    await legacy.append("abc", { type: "message", data: { owner: "A" } })
+    const foreign = { job_id: "ABC", seq: 2, at: "2026-12-26T00:00:00.000Z", type: "message", data: { owner: "B" } }
+    await appendFile(legacy.pathFor("abc"), `${JSON.stringify(foreign)}\n{"job_id":"abc","seq":3,"at":"2026-`)
+
+    const store = SqliteEventStore.open({ path: join(dir, "events.sqlite") })
+    openStores.push(store)
+    const log = new SqliteJobEventLog(store, { legacyJobsDir: jobsDir })
+
+    const page = await log.read("abc", 0, 10)
+    expect(page.events.map((e) => [e.job_id, e.seq, e.data.owner])).toEqual([["abc", 1, "A"]])
+    expect(existsSync(legacy.pathFor("abc"))).toBe(false)
+    expect(existsSync(`${legacy.pathFor("abc")}.imported`)).toBe(true)
+    expect((await log.append("abc", { type: "message", data: { owner: "A2" } }))?.seq).toBe(2)
   })
 })

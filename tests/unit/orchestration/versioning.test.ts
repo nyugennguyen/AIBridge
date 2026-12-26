@@ -79,10 +79,8 @@ describe("M4-V supported record versions", () => {
     // did not account for event-payload compatibility. A payload shape change is
     // answered by a record version bump; a migration answers a layout change.
     // Conflating the two constants is how the unversionable break happened.
-    expect(CURRENT_DATABASE_VERSION).toBe(2)
+    expect(CURRENT_DATABASE_VERSION).toBe(3)
     expect(FROZEN_DOMAIN_SCHEMA_VERSION).toBe(1)
-    // Both are 2 today, which is exactly why the naming had to be made
-    // explicit: they are different axes that happen to coincide numerically.
     expect(typeof CURRENT_DATABASE_VERSION).toBe("number")
   })
 })

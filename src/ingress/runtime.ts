@@ -18,13 +18,15 @@
  * nothing at all for `worker`. Neither difference touches a decision.
  */
 
+import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { loadConfig } from "../config/loader.js"
 import type { BridgeConfig } from "../config/types.js"
 import type { JobRecord } from "../jobs/types.js"
 import { JobManager } from "../jobs/manager.js"
 import { JsonFileJobStore } from "../jobs/store.js"
-import { FileJobEventLog } from "../jobs/events.js"
+import { SqliteJobEventLog } from "../jobs/sqlite-event-log.js"
+import { SqliteEventStore } from "../orchestration/event-store/index.js"
 import { finishEndedJob } from "../jobs/dependents.js"
 import { SdkOpencodeClientAdapter } from "../opencode/client.js"
 import type { OpencodeClient } from "../opencode/types.js"
@@ -110,6 +112,7 @@ export interface Runtime {
   readonly jobManager: JobManager
   readonly taskGraphSyncer: FileTaskGraphSyncer
   readonly callbackReporter: CallbackReporter
+  readonly eventStore?: SqliteEventStore
   readonly egressOutboxStore?: EgressOutboxStore
   /** Present when `runtime.kind` is `claude`: executes `/trigger` jobs on Claude Code. */
   readonly claudeJobRunner?: ClaudeJobRunner
@@ -147,162 +150,173 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
         })
       : new UnconfiguredOpencodeClient())
 
-  // Every error stored on a job is served by `GET /jobs/:id` and, for jobs
-  // without a runtime result (OpenCode), is the `/report` summary. Text from
-  // OpenCode or its client library is scrubbed of this node's secrets first.
-  const knownSecrets = [
-    options.bearerToken,
-    options.operatorToken,
-    opencodeConfig !== undefined ? options.environment[opencodeConfig.password_env] : undefined,
-  ].filter((value): value is string => typeof value === "string" && value.length > 0)
-  // `GET /jobs/:id/events`: `<state>/jobs/<sha256(id)>.events.jsonl`, redacted like
-  // job results (block R) before anything is written.
-  const jobEvents = new FileJobEventLog(join(options.stateDir, "jobs"), {
-    redact: (text) => redactSecretsFromText(text, knownSecrets),
-  })
-  const jobManager = new JobManager(new JsonFileJobStore(join(options.stateDir, "jobs")), {
-    redactError: (text) => redactSecretsFromText(text, knownSecrets),
-    events: jobEvents,
-  })
-  const taskGraphSyncer = new FileTaskGraphSyncer(join(options.stateDir, "tasks.md"))
-  const egressOutboxStore =
-    options.deps?.egressOutboxStore ??
-    new EgressOutboxStore(join(options.stateDir, "egress_outbox.db"))
-  const callbackReporter = new CallbackReporter({
-    attempts: config.timeouts.callback_retry_attempts,
-    baseDelayMs: 250,
-    agents: config.agents,
-    outboxStore: egressOutboxStore,
-    // Phase 3: reports are signed with this node's key when it has one.
-    signer: createProfileRequestSigner({ stateDir: options.stateDir, agentId: config.agent_id }),
-  })
-  const reportTerminalJob = createTerminalJobReporter({
-    jobManager,
-    callbackReporter,
-    agentId: config.agent_id,
-    bearerToken: options.bearerToken,
-  })
+  await mkdir(options.stateDir, { recursive: true })
+  const eventStore = SqliteEventStore.open({ path: join(options.stateDir, "events.sqlite") })
+  try {
+    // Every error stored on a job is served by `GET /jobs/:id` and, for jobs
+    // without a runtime result (OpenCode), is the `/report` summary. Text from
+    // OpenCode or its client library is scrubbed of this node's secrets first.
+    const knownSecrets = [
+      options.bearerToken,
+      options.operatorToken,
+      opencodeConfig !== undefined ? options.environment[opencodeConfig.password_env] : undefined,
+    ].filter((value): value is string => typeof value === "string" && value.length > 0)
+    // `GET /jobs/:id/events`: SQLite v3 event store (`<state>/events.sqlite`),
+    // redacted like job results (block R) before anything is written. Existing
+    // `*.events.jsonl` files in `<state>/jobs` are imported once on startup.
+    const jobEvents = new SqliteJobEventLog(eventStore, {
+      legacyJobsDir: join(options.stateDir, "jobs"),
+      redact: (text) => redactSecretsFromText(text, knownSecrets),
+    })
+    await jobEvents.importAllLegacyFiles()
+    const jobManager = new JobManager(new JsonFileJobStore(join(options.stateDir, "jobs")), {
+      redactError: (text) => redactSecretsFromText(text, knownSecrets),
+      events: jobEvents,
+    })
+    const taskGraphSyncer = new FileTaskGraphSyncer(join(options.stateDir, "tasks.md"))
+    const egressOutboxStore =
+      options.deps?.egressOutboxStore ??
+      new EgressOutboxStore(join(options.stateDir, "egress_outbox.db"))
+    const callbackReporter = new CallbackReporter({
+      attempts: config.timeouts.callback_retry_attempts,
+      baseDelayMs: 250,
+      agents: config.agents,
+      outboxStore: egressOutboxStore,
+      // Phase 3: reports are signed with this node's key when it has one.
+      signer: createProfileRequestSigner({ stateDir: options.stateDir, agentId: config.agent_id }),
+    })
+    const reportTerminalJob = createTerminalJobReporter({
+      jobManager,
+      callbackReporter,
+      agentId: config.agent_id,
+      bearerToken: options.bearerToken,
+    })
 
-  // Runtime processes a previous bridge spawned and could not stop (it was
-  // SIGKILLed or crashed): stopped first, before their worktrees are swept,
-  // jobs are reconciled or relaunched, or anything is served. Only a verified
-  // process is signalled (`terminateOrphanedRuntimeProcesses`). The caller
-  // holds the profile's state lock, so no live process owns these records.
-  const processRegistry = new FileRuntimeProcessRegistry(join(options.stateDir, RUNTIME_PROCESSES_DIR))
-  const orphanedProcesses = await terminateOrphanedRuntimeProcesses({
-    registry: processRegistry,
-    ...(options.log !== undefined ? { log: options.log } : {}),
-  })
+    // Runtime processes a previous bridge spawned and could not stop (it was
+    // SIGKILLed or crashed): stopped first, before their worktrees are swept,
+    // jobs are reconciled or relaunched, or anything is served. Only a verified
+    // process is signalled (`terminateOrphanedRuntimeProcesses`). The caller
+    // holds the profile's state lock, so no live process owns these records.
+    const processRegistry = new FileRuntimeProcessRegistry(join(options.stateDir, RUNTIME_PROCESSES_DIR))
+    const orphanedProcesses = await terminateOrphanedRuntimeProcesses({
+      registry: processRegistry,
+      ...(options.log !== undefined ? { log: options.log } : {}),
+    })
 
-  // Per-job worktrees under `<state>/repos` and `<state>/worktrees` (Phase 5).
-  // Nothing runs yet, so every worktree on disk was left by a previous process.
-  const repoWorkspaces =
-    config.runtime.kind === "claude"
-      ? (options.deps?.repoWorkspaces ?? new RepoWorkspaceManager({ stateDir: options.stateDir }))
-      : undefined
-  if (repoWorkspaces !== undefined) await repoWorkspaces.sweepStale().catch(() => undefined)
+    // Per-job worktrees under `<state>/repos` and `<state>/worktrees` (Phase 5).
+    // Nothing runs yet, so every worktree on disk was left by a previous process.
+    const repoWorkspaces =
+      config.runtime.kind === "claude"
+        ? (options.deps?.repoWorkspaces ?? new RepoWorkspaceManager({ stateDir: options.stateDir }))
+        : undefined
+    if (repoWorkspaces !== undefined) await repoWorkspaces.sweepStale().catch(() => undefined)
 
-  const claudeJobRunner =
-    config.runtime.kind === "claude"
-      ? new ClaudeJobRunner({
-          config,
+    const claudeJobRunner =
+      config.runtime.kind === "claude"
+        ? new ClaudeJobRunner({
+            config,
+            jobManager,
+            taskGraphSyncer,
+            reportTerminalJob,
+            events: jobEvents,
+            processTracker: processRegistry,
+            ...(repoWorkspaces !== undefined ? { workspaces: repoWorkspaces } : {}),
+            // Redacted from script output tails, should a script echo them.
+            knownSecrets: [options.bearerToken, options.operatorToken].filter(
+              (value): value is string => typeof value === "string" && value.length > 0,
+            ),
+            adapterOptions: {
+              // The adapter's sanitizer forwards PATH, HOME and the Claude
+              // provider credentials (ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN)
+              // from this environment and strips other secrets.
+              env: options.environment,
+              ...options.deps?.claudeAdapterOptions,
+            },
+          })
+        : undefined
+
+    // OpenCode jobs whose session monitor is running in this process. The
+    // periodic sweep skips them: `waitForIdle` enforces their deadline itself.
+    const monitoredJobs = new Set<string>()
+    const baseMonitorSession: (job: JobRecord) => Promise<void> =
+      options.deps?.monitorSession ??
+      (async (job) => {
+        if (!job.opencodeSessionId) throw new Error(`Job ${job.id} has no opencode session`)
+        let failure: string | undefined
+        try {
+          await waitForIdle(opencodeClient, job.opencodeSessionId, {
+            directory: job.trigger.project_dir,
+            timeoutMs: job.trigger.timeout_seconds * 1000,
+            pollIntervalMs: 1000,
+            permissionPolicy: new StaticPermissionPolicy(config.permissions),
+            operatorApproved: job.approval?.status === "approved",
+          })
+        } catch (error) {
+          failure = error instanceof Error ? error.message : "Session failed"
+        }
+        let terminalJob: JobRecord
+        try {
+          terminalJob = failure === undefined ? await jobManager.markCompleted(job.id) : await jobManager.markFailed(job.id, failure)
+        } catch {
+          // Already terminal: whoever ended it owns its report.
+          return
+        }
+        await taskGraphSyncer
+          .syncJobToTask(job.trigger.task_id ?? `#${job.id}`, failure === undefined ? "done" : "failed")
+          .catch(() => undefined)
+
+        // Dependents are settled with guarded writes (a dependent a cancel or
+        // the sweep ended meanwhile is skipped), the ones failed here are
+        // reported here, and nothing in it can stop this job's own report.
+        await finishEndedJob(terminalJob, {
           jobManager,
-          taskGraphSyncer,
           reportTerminalJob,
-          events: jobEvents,
-          processTracker: processRegistry,
-          ...(repoWorkspaces !== undefined ? { workspaces: repoWorkspaces } : {}),
-          // Redacted from script output tails, should a script echo them.
-          knownSecrets: [options.bearerToken, options.operatorToken].filter(
-            (value): value is string => typeof value === "string" && value.length > 0,
-          ),
-          adapterOptions: {
-            // The adapter's sanitizer forwards PATH, HOME and the Claude
-            // provider credentials (ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN)
-            // from this environment and strips other secrets.
-            env: options.environment,
-            ...options.deps?.claudeAdapterOptions,
+          syncFailedTask: (failed) => taskGraphSyncer.syncJobToTask(failed.trigger.task_id ?? `#${failed.id}`, "failed"),
+          launch: async (unblocked) => {
+            try {
+              const { running } = await startOpencodeSession(unblocked, { jobManager, opencodeClient, reportTerminalJob })
+              void monitorSession(running).catch(async (err: unknown) => {
+                const failed = await jobManager
+                  .markFailed(unblocked.id, err instanceof Error ? err.message : "Session monitor failed")
+                  .catch(() => undefined)
+                if (failed !== undefined) await reportTerminalJob(failed)
+              })
+            } catch {
+              // OpenCode refused: the job is already failed and reported. The
+              // marker refused: another path owns this job; leave it alone.
+            }
           },
         })
-      : undefined
-
-  // OpenCode jobs whose session monitor is running in this process. The
-  // periodic sweep skips them: `waitForIdle` enforces their deadline itself.
-  const monitoredJobs = new Set<string>()
-  const baseMonitorSession: (job: JobRecord) => Promise<void> =
-    options.deps?.monitorSession ??
-    (async (job) => {
-      if (!job.opencodeSessionId) throw new Error(`Job ${job.id} has no opencode session`)
-      let failure: string | undefined
-      try {
-        await waitForIdle(opencodeClient, job.opencodeSessionId, {
-          directory: job.trigger.project_dir,
-          timeoutMs: job.trigger.timeout_seconds * 1000,
-          pollIntervalMs: 1000,
-          permissionPolicy: new StaticPermissionPolicy(config.permissions),
-          operatorApproved: job.approval?.status === "approved",
-        })
-      } catch (error) {
-        failure = error instanceof Error ? error.message : "Session failed"
-      }
-      let terminalJob: JobRecord
-      try {
-        terminalJob = failure === undefined ? await jobManager.markCompleted(job.id) : await jobManager.markFailed(job.id, failure)
-      } catch {
-        // Already terminal: whoever ended it owns its report.
-        return
-      }
-      await taskGraphSyncer
-        .syncJobToTask(job.trigger.task_id ?? `#${job.id}`, failure === undefined ? "done" : "failed")
-        .catch(() => undefined)
-
-      // Dependents are settled with guarded writes (a dependent a cancel or
-      // the sweep ended meanwhile is skipped), the ones failed here are
-      // reported here, and nothing in it can stop this job's own report.
-      await finishEndedJob(terminalJob, {
-        jobManager,
-        reportTerminalJob,
-        syncFailedTask: (failed) => taskGraphSyncer.syncJobToTask(failed.trigger.task_id ?? `#${failed.id}`, "failed"),
-        launch: async (unblocked) => {
-          try {
-            const { running } = await startOpencodeSession(unblocked, { jobManager, opencodeClient, reportTerminalJob })
-            void monitorSession(running).catch(async (err: unknown) => {
-              const failed = await jobManager
-                .markFailed(unblocked.id, err instanceof Error ? err.message : "Session monitor failed")
-                .catch(() => undefined)
-              if (failed !== undefined) await reportTerminalJob(failed)
-            })
-          } catch {
-            // OpenCode refused: the job is already failed and reported. The
-            // marker refused: another path owns this job; leave it alone.
-          }
-        },
       })
-    })
-  const monitorSession = async (job: JobRecord): Promise<void> => {
-    monitoredJobs.add(job.id)
-    try {
-      await baseMonitorSession(job)
-    } finally {
-      monitoredJobs.delete(job.id)
+    const monitorSession = async (job: JobRecord): Promise<void> => {
+      monitoredJobs.add(job.id)
+      try {
+        await baseMonitorSession(job)
+      } finally {
+        monitoredJobs.delete(job.id)
+      }
     }
-  }
-  const isJobActive = (jobId: string): boolean =>
-    monitoredJobs.has(jobId) || (claudeJobRunner?.activeJobIds().includes(jobId) ?? false)
+    const isJobActive = (jobId: string): boolean =>
+      monitoredJobs.has(jobId) || (claudeJobRunner?.activeJobIds().includes(jobId) ?? false)
 
-  return {
-    config,
-    opencodeClient,
-    jobManager,
-    taskGraphSyncer,
-    callbackReporter,
-    egressOutboxStore,
-    ...(claudeJobRunner ? { claudeJobRunner } : {}),
-    ...(repoWorkspaces ? { repoWorkspaces } : {}),
-    monitorSession,
-    reportTerminalJob,
-    isJobActive,
-    processRegistry,
-    orphanedProcesses,
+    return {
+      config,
+      opencodeClient,
+      jobManager,
+      taskGraphSyncer,
+      callbackReporter,
+      eventStore,
+      egressOutboxStore,
+      ...(claudeJobRunner ? { claudeJobRunner } : {}),
+      ...(repoWorkspaces ? { repoWorkspaces } : {}),
+      monitorSession,
+      reportTerminalJob,
+      isJobActive,
+      processRegistry,
+      orphanedProcesses,
+    }
+  } catch (error) {
+    eventStore.close()
+    throw error
   }
 }

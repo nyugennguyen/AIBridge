@@ -88,7 +88,7 @@ Extend `capabilityProfileSchema` additively in 3.3.0:
   },
   codex?: {
     sandbox: "read-only" | "workspace-write" | "danger-full-access",
-    approvals_reviewer?: "user" | "auto-review" | "auto_review",
+    approvals_reviewer?: "user" | "auto-review",
     approve_for_me?: boolean,
   },
   opencode?: {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CLI_VERSION="3.2.4"
+CLI_VERSION="3.3.0"
 
 YES=0
 WITH_UNITS=0
@@ -25,7 +25,9 @@ Usage: install.sh [options]
 
 Options:
   --yes, -y              answer yes to every prompt (required when there is no terminal)
-  --role ROLE            worker (default) | orchestrator | both
+  --accept-jobs          this node accepts /trigger jobs (default)
+  --no-accept-jobs       this node does not accept /trigger jobs (orchestrator-only)
+  --role ROLE            (deprecated) worker (default) | orchestrator | both
   --runtime RT           opencode | claude | auto (default: whichever is on PATH, opencode first)
   --profile NAME         profile name used in the printed next steps
   --with-claude-plugin        install the Claude Code plugin after installing aibr
@@ -42,7 +44,7 @@ Options:
 Environment:
   AIBRIDGE_VERSION        npm version/tag to install (default: latest)
   AIBRIDGE_PACKAGE        full package spec to install instead (e.g. a local
-                          ./nyugennguyen-aibridge-3.2.4.tgz for pre-release testing)
+                          ./nyugennguyen-aibridge-3.3.0.tgz for pre-release testing)
   AIBRIDGE_ROUTER_BIN     path to an aibr-router binary (with --ingress router)
   AIBRIDGE_INGRESS_OUTBOX absolute path of the admission store (with --ingress router)
 USAGE
@@ -58,6 +60,8 @@ parse_args() {
       --without-claude-plugin) WITH_PLUGIN=0 ;;
       --with-antigravity-plugin) WITH_ANTIGRAVITY_PLUGIN=1 ;;
       --without-antigravity-plugin) WITH_ANTIGRAVITY_PLUGIN=0 ;;
+      --accept-jobs) ROLE="worker" ;;
+      --no-accept-jobs) ROLE="orchestrator" ;;
       --role) shift; ROLE="${1:-}" ;;
       --role=*) ROLE="${1#--role=}" ;;
       --runtime) shift; RUNTIME="${1:-}" ;;

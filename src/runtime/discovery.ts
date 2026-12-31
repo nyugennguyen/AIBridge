@@ -1,5 +1,4 @@
 import { execFile as defaultExecFile } from "node:child_process"
-import { existsSync, statSync } from "node:fs"
 import { stat as fsStat } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
@@ -12,6 +11,7 @@ import { ClaudeCodeRuntimeAdapter, type SpawnFunction } from "./claude-adapter.j
 import { CodexRuntimeAdapter } from "./codex-adapter.js"
 import { DEFAULT_RUNTIME_PROBE_TIMEOUT_MS } from "./constants.js"
 import { OpencodeRuntimeAdapter } from "./opencode-adapter.js"
+import { sanitizeChildProcessEnv } from "./sanitizer.js"
 import {
   agentInstallationSchema,
   nodeContextSchema,
@@ -25,6 +25,14 @@ import type { AgentRuntimeAdapter } from "./types.js"
 const execFileAsync = promisify(defaultExecFile)
 
 export type SupportedRuntimeKind = "opencode" | "claude" | "codex"
+
+export interface InstalledRuntimeSummary {
+  kind: SupportedRuntimeKind
+  available: boolean
+  version?: string
+  binary_path?: string
+  reason?: string
+}
 
 export interface RuntimeBinaryMetadata {
   path: string
@@ -136,7 +144,7 @@ export class RuntimeDiscoveryService {
       try {
         const { stdout } = await execFileAsync(filePath, args, {
           timeout: timeoutMs,
-          env: this.#env,
+          env: sanitizeChildProcessEnv(this.#env, []),
         })
         return { ok: true, stdout: String(stdout) }
       } catch {
@@ -446,4 +454,47 @@ function failure(category: ContractError["category"], code: string, message: str
 
 function success<T>(value: T): Result<T> {
   return { ok: true, value }
+}
+
+/**
+ * Probe all supported local runtime binaries (`opencode`, `claude`, `codex`)
+ * and return a serializable summary suitable for `aibr doctor` and `/health`.
+ * Never throws: individual probe errors and unexpected rejections are reported
+ * on the affected runtime entry as `available: false` with a `reason`.
+ */
+export async function discoverInstalledRuntimes(options?: {
+  nodeId?: string
+  env?: NodeJS.ProcessEnv
+  probeTimeoutMs?: number
+}): Promise<InstalledRuntimeSummary[]> {
+  try {
+    const service = new RuntimeDiscoveryService({
+      nodeId: options?.nodeId ?? "local",
+      projects: {
+        resolve: async () =>
+          failure(
+            "policy_denied",
+            "runtime.discovery.no_project_scope",
+            "Project resolution is unavailable during runtime discovery.",
+          ),
+      },
+      env: options?.env,
+      probeTimeoutMs: options?.probeTimeoutMs,
+    })
+    const entries = await service.discoverAll()
+    return entries.map((entry): InstalledRuntimeSummary => ({
+      kind: entry.kind,
+      available: entry.installed,
+      ...(entry.version !== undefined ? { version: entry.version } : {}),
+      ...(entry.executablePath !== undefined ? { binary_path: entry.executablePath } : {}),
+      ...(!entry.installed && entry.error !== undefined ? { reason: entry.error } : {}),
+    }))
+  } catch (error) {
+    const reason = `Runtime discovery failed: ${error instanceof Error ? error.message : String(error)}`
+    return (["opencode", "claude", "codex"] as const).map((kind) => ({
+      kind,
+      available: false,
+      reason,
+    }))
+  }
 }

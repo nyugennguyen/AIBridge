@@ -627,7 +627,10 @@ export class ClaudeCodeRuntimeAdapter implements AgentRuntimeAdapter {
       }, this.#probeTimeoutMs)
 
       let stdout = ""
-      const child = this.#spawn(this.#executablePath, ["--version"], { stdio: ["ignore", "pipe", "pipe"] })
+      const child = this.#spawn(this.#executablePath, ["--version"], {
+        env: sanitizeChildProcessEnv(this.#env, []),
+        stdio: ["ignore", "pipe", "pipe"],
+      })
 
       child.stdout?.on("data", (chunk: Buffer) => {
         stdout += chunk.toString("utf8")

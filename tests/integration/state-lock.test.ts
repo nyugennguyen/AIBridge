@@ -405,7 +405,7 @@ describe("startIngressWorker (router ingress)", () => {
   }
 
   it("reconciles and relaunches before draining, and holds the profile lock until stop()", async () => {
-    const base = testConfig()
+    const { capability_profiles: _profiles, ...base } = testConfig()
     const config: BridgeConfig = {
       ...base,
       bridge: { ...base.bridge, ingress_mode: "router" },

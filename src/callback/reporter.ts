@@ -69,9 +69,9 @@ export class CallbackReporter {
         agents: this.options.agents ?? [],
       })
 
-      // Attempt immediate transmission with single-record claim batch size
-      const { token, rows } = this.options.outboxStore.claim(Date.now(), 1)
-      for (const claimedRow of rows) {
+      // Attempt immediate transmission by claiming this exact enqueued record
+      const { token, row: claimedRow } = this.options.outboxStore.claimById(row.outbox_id, Date.now())
+      if (claimedRow !== null) {
         await this.options.outboxStore.deliverClaimedRow(claimedRow, token, bearerToken, {
           fetcher: this.fetcher,
           ...(this.options.signer ? { signer: this.options.signer } : {}),
@@ -156,6 +156,7 @@ export class CallbackReporter {
         ...(this.options.signer ? { signer: this.options.signer } : {}),
         ...this.timeoutOption(),
         nowMs,
+        ...(row.outbox_id.startsWith("job-event:") ? { treat404AsTerminal: true } : {}),
       })
       const after = this.options.outboxStore.get(row.outbox_id)
       if (after?.status === "delivered") {
@@ -168,5 +169,47 @@ export class CallbackReporter {
     }
 
     return { delivered, failed, requeued }
+  }
+}
+
+export const DEFAULT_EGRESS_DRAIN_INTERVAL_MS = 5_000
+
+/**
+ * Starts a periodic single-flight drain loop for pending and stale rows in the
+ * durable egress outbox. Triggers one immediate pass on startup, swallows
+ * unexpected errors so the timer stays alive, and unrefs the interval so tests
+ * exit cleanly.
+ */
+export function startEgressOutboxDrain(options: {
+  readonly callbackReporter: CallbackReporter
+  readonly bearerToken: string | null
+  readonly intervalMs?: number
+  readonly limit?: number
+}): () => void {
+  let stopped = false
+  let draining = false
+  const limit = options.limit ?? 25
+
+  const runOnce = async (): Promise<void> => {
+    if (stopped || draining) return
+    draining = true
+    try {
+      await options.callbackReporter.drainPending(options.bearerToken, { limit })
+    } catch {
+      /* background drain retries on the next tick */
+    } finally {
+      draining = false
+    }
+  }
+
+  void runOnce()
+  const timer = setInterval(() => {
+    void runOnce()
+  }, options.intervalMs ?? DEFAULT_EGRESS_DRAIN_INTERVAL_MS)
+  timer.unref()
+
+  return () => {
+    stopped = true
+    clearInterval(timer)
   }
 }

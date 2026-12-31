@@ -41,7 +41,7 @@ import { readProcessStartTimeAsync } from "../host/process-identity.js"
 
 export const RUNTIME_PROCESSES_DIR = "runtime-processes"
 
-export type RuntimeProcessRole = "claude" | "script"
+export type RuntimeProcessRole = "claude" | "codex" | "script"
 
 export interface RuntimeProcessRecord {
   readonly jobId: string

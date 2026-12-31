@@ -2,10 +2,11 @@ import type { FastifyInstance } from "fastify"
 import { reportCallbackSchema } from "../../config/schemas.js"
 import { createAuthProvider } from "../../security/auth-provider.js"
 import { requireIdentityGuard } from "../../pairing/verifier.js"
-import { startOpencodeSession } from "../../opencode/launch.js"
 import { RemoteReportApplyError, type DependentsOutcome } from "../../jobs/manager.js"
+import type { DispatchLedgerEntry } from "../../jobs/dispatch-ledger.js"
+import { writeReportHandoffToMemory } from "../../memory/handoff-writer.js"
 import type { AppDependencies } from "../app.js"
-import { terminalReporter } from "./claude-dispatch.js"
+import { launchUnblockedJob, terminalReporter } from "./claude-dispatch.js"
 
 export function registerReportRoute(app: FastifyInstance, dependencies: AppDependencies): void {
   const auth = createAuthProvider(
@@ -35,6 +36,67 @@ export function registerReportRoute(app: FastifyInstance, dependencies: AppDepen
       (candidate) => candidate.source_agent_id === report.source_agent_id,
     )
     if (!source) return reply.code(403).send({ error: `Source ${report.source_agent_id} is not authorized` })
+
+    // Persist report durably in requester's dispatch ledger BEFORE 202 (ADR 0018, §3.3 inv 4).
+    let ledgerEntry: DispatchLedgerEntry | undefined
+    let shouldWakeOnReport = false
+    if (dependencies.dispatchLedger !== undefined) {
+      const reportInput = {
+        job_id: report.job_id,
+        peer: report.source_agent_id,
+        status: report.status,
+        summary: report.summary,
+        findings: report.findings,
+        artifacts: report.artifacts,
+        started_at: report.started_at,
+        completed_at: report.completed_at,
+        ...(report.sha !== undefined ? { sha: report.sha } : {}),
+      }
+      if (dependencies.dispatchLedger.applyReportChecked !== undefined) {
+        const result = await dependencies.dispatchLedger.applyReportChecked(reportInput)
+        if (result.mismatch) {
+          return reply.code(403).send({
+            code: "peer_mismatch",
+            error: "Report source does not match dispatched peer",
+          })
+        }
+        ledgerEntry = result.entry
+        shouldWakeOnReport = result.applied && !result.created
+      } else {
+        ledgerEntry = await dependencies.dispatchLedger.applyReport(reportInput)
+        shouldWakeOnReport = true
+      }
+    }
+
+    if (shouldWakeOnReport && ledgerEntry !== undefined && dependencies.onReportApplied !== undefined) {
+      try {
+        await dependencies.onReportApplied(ledgerEntry, report)
+      } catch (error) {
+        dependencies.log?.(
+          "warn",
+          `onReportApplied failed for job ${report.job_id}: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+    }
+
+    if (dependencies.memoryRepository !== undefined) {
+      try {
+        const result = await writeReportHandoffToMemory({
+          report,
+          config: dependencies.config,
+          ...(ledgerEntry !== undefined ? { ledgerEntry } : {}),
+          memoryRepository: dependencies.memoryRepository,
+        })
+        if (!result.ok) {
+          dependencies.log?.("warn", `memory handoff write failed for job ${report.job_id}: ${result.error ?? "unknown error"}`)
+        }
+      } catch (error) {
+        dependencies.log?.(
+          "warn",
+          `memory handoff write failed for job ${report.job_id}: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+    }
 
     let outcome: DependentsOutcome
     let failure: RemoteReportApplyError | undefined
@@ -66,13 +128,7 @@ export function registerReportRoute(app: FastifyInstance, dependencies: AppDepen
       })
     }
     for (const job of unblocked) {
-      try {
-        const { running } = await startOpencodeSession(job, { ...dependencies, reportTerminalJob: terminalReporter(dependencies) })
-        void dependencies.monitorSession(running)
-      } catch {
-        // OpenCode refused: the job is already failed and reported. The marker
-        // refused: another path owns this job; leave it alone.
-      }
+      void launchUnblockedJob(job, dependencies)
     }
     if (failure !== undefined) throw failure.reason
     dependencies.shadowMirror?.mirrorReport(request.body, true)

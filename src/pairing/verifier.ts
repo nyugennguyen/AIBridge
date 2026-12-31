@@ -37,7 +37,11 @@ export interface RequestIdentityGuard {
    * `/trigger` and `/report`). When the request is signed it must equal the
    * verified key's enrolled agent id.
    */
-  check(request: FastifyRequest, claimedAgentId: unknown): Promise<IdentityCheck>
+  check(
+    request: FastifyRequest,
+    claimedAgentId: unknown,
+    options?: { readonly requireSigned?: boolean },
+  ): Promise<IdentityCheck>
 }
 
 /** Refusals that mean "a real credential this node does not (or no longer) trusts". */
@@ -72,10 +76,11 @@ export function createRequestIdentityGuard(options: {
 
   return {
     mode,
-    async check(request, claimedAgentId) {
-      if (mode === "off") return { ok: true, agentId: null }
+    async check(request, claimedAgentId, options) {
+      const requireSigned = options?.requireSigned === true
+      if (!requireSigned && mode === "off") return { ok: true, agentId: null }
       if (!hasSignatureHeaders(request.headers)) {
-        if (mode === "optional") return { ok: true, agentId: null }
+        if (!requireSigned && mode === "optional") return { ok: true, agentId: null }
         return refuse(
           401,
           "signature_required",

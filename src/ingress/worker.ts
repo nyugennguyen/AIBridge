@@ -21,8 +21,9 @@
 
 import { createRuntime, type Runtime, type RuntimeOptions } from "./runtime.js"
 import { IngressDrainer, type IngressLifecycleObserver } from "./drainer.js"
-import { reconcileJobsAfterRestart, startPeriodicSweep, type RestartReconcileResult } from "../jobs/reconcile.js"
-import { relaunchOpencodeJobs } from "../server/routes/opencode-dispatch.js"
+import { startEgressOutboxDrain } from "../callback/reporter.js"
+import { notRelaunchedError, reconcileJobsAfterRestart, relaunchJobs, startPeriodicSweep, waitUntil, type RestartReconcileResult } from "../jobs/reconcile.js"
+import { startOpencodeSession } from "../opencode/launch.js"
 import { acquireStateLock, type StateLock } from "../host/state-lock.js"
 
 export const INGRESS_OUTBOX_ENV = "AIBRIDGE_INGRESS_OUTBOX"
@@ -67,6 +68,8 @@ export interface IngressWorkerOptions extends RuntimeOptions {
   readonly ingressObserver?: IngressLifecycleObserver
   /** Period of the deadline sweep. Default 60 s; tests shorten it. */
   readonly sweepIntervalMs?: number
+  /** Period of the background egress outbox drain loop. Default 5 s; tests shorten it. */
+  readonly egressDrainIntervalMs?: number
 }
 
 export const DEFAULT_POLL_INTERVAL_MS = 500
@@ -138,6 +141,7 @@ async function startIngressWorkerHoldingLock(
       observer: options.ingressObserver,
     })
   } catch (error) {
+    runtime.eventStore?.close()
     throw new Error(
       `Cannot open the admission store at ${storePath}: ` +
         `${error instanceof Error ? error.message : String(error)}. ` +
@@ -161,22 +165,45 @@ async function startIngressWorkerHoldingLock(
     void runtime.reportTerminalJob(job)
   }
   // Awaited before the first drain, so a relaunch never races new work.
-  await relaunchOpencodeJobs(reconciled.relaunch, {
-      jobManager: runtime.jobManager,
-      opencodeClient: runtime.opencodeClient,
-      taskGraphSyncer: runtime.taskGraphSyncer,
-      monitorSession: runtime.monitorSession,
-      reportTerminalJob: runtime.reportTerminalJob,
-      callbackReporter: runtime.callbackReporter,
-      config: runtime.config,
-      bearerToken: options.bearerToken,
-  })
+  // Router mode forbids capability_profiles (see bridgeConfigSchema.superRefine)
+  // and dispatches through startOpencodeSession in IngressDrainer, so relaunch
+  // uses the same legacy OpenCode launcher here after a single health wait.
+  if (reconciled.relaunch.length > 0) {
+    const healthy = await waitUntil(() => runtime.opencodeClient.health(), {
+      timeoutMs: 15_000,
+      intervalMs: 500,
+    })
+    await relaunchJobs(reconciled.relaunch, async (job) => {
+      if (!healthy) {
+        const failed = await runtime.jobManager
+          .markFailed(job.id, notRelaunchedError("OpenCode unavailable"))
+          .catch(() => undefined)
+        if (failed !== undefined) {
+          await runtime.taskGraphSyncer.syncJobToTask(job.trigger.task_id ?? `#${job.id}`, "failed").catch(() => undefined)
+          await runtime.reportTerminalJob(failed)
+        }
+        return
+      }
+      const { running } = await startOpencodeSession(job, {
+        jobManager: runtime.jobManager,
+        opencodeClient: runtime.opencodeClient,
+        reportTerminalJob: runtime.reportTerminalJob,
+      })
+      await runtime.taskGraphSyncer.syncJobToTask(job.trigger.task_id ?? `#${job.id}`, "running").catch(() => undefined)
+      void runtime.monitorSession(running)
+    })
+  }
   const restartReconcile = reconciled
   const stopSweep = startPeriodicSweep({
     jobManager: runtime.jobManager,
     reportTerminalJob: runtime.reportTerminalJob,
     isActive: runtime.isJobActive,
     ...(options.sweepIntervalMs !== undefined ? { intervalMs: options.sweepIntervalMs } : {}),
+  })
+  const stopEgressDrain = startEgressOutboxDrain({
+    callbackReporter: runtime.callbackReporter,
+    bearerToken: options.bearerToken,
+    ...(options.egressDrainIntervalMs !== undefined ? { intervalMs: options.egressDrainIntervalMs } : {}),
   })
 
   drainer.start(options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS)
@@ -185,7 +212,9 @@ async function startIngressWorkerHoldingLock(
   const stopped = new Promise<void>((resolve) => {
     stop = () => {
       stopSweep()
+      stopEgressDrain()
       drainer.stop()
+      runtime.eventStore?.close()
       lock.release()
       resolve()
     }

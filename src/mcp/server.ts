@@ -3,6 +3,8 @@
  * line. stdout carries protocol frames ONLY; diagnostics go to stderr.
  */
 import { CLI_VERSION } from "../version.js"
+import type { WakeIpcEnvelope } from "../wake/ipc.js"
+import { formatWakeNoticeText, type WakePayload } from "../wake/payload.js"
 import { BridgeTools, TOOL_DEFINITIONS } from "./bridge-tools.js"
 
 export const SUPPORTED_PROTOCOL_VERSIONS: readonly string[] = ["2025-06-18", "2025-03-26", "2024-11-05"]
@@ -59,7 +61,7 @@ export class McpServer {
           id,
           result: {
             protocolVersion,
-            capabilities: { tools: {} },
+            capabilities: { tools: {}, experimental: { "claude/channel": {} } },
             serverInfo: { name: "aibridge", version: CLI_VERSION },
           },
         }
@@ -84,6 +86,26 @@ export class McpServer {
 
 function errorResponse(id: string | number | null, code: number, message: string): JsonRpcResponse {
   return { jsonrpc: "2.0", id, error: { code, message } }
+}
+
+/** Format a wake IPC envelope as a newline-terminated `notifications/claude/channel` JSON-RPC 2.0 frame. */
+export function formatChannelNotification(envelope: WakeIpcEnvelope): string {
+  return (
+    JSON.stringify({
+      jsonrpc: "2.0",
+      method: "notifications/claude/channel",
+      params: {
+        content: formatWakeNoticeText(envelope.payload as WakePayload),
+        meta: {
+          job_id: envelope.payload.job_id,
+          peer: envelope.payload.peer,
+          status: envelope.payload.status,
+          display_state: envelope.payload.display_state,
+          untrusted_worker_output: "true",
+        },
+      },
+    }) + "\n"
+  )
 }
 
 export interface StdioStreams {

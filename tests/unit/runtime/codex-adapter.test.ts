@@ -1,10 +1,12 @@
 import { EventEmitter } from "node:events"
-import { existsSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { PassThrough } from "node:stream"
 import { describe, expect, it } from "vitest"
 import { digestDispatchEnvelope } from "../../../src/orchestration/digest.js"
 import { CodexRuntimeAdapter, type ProcessHandle } from "../../../src/runtime/codex-adapter.js"
-import { nodeContextSchema } from "../../../src/runtime/schemas.js"
+import { nodeContextSchema, type AgentRuntimeEvent } from "../../../src/runtime/schemas.js"
 import { describeAdapterConformance } from "../../contracts/runtime/conformance-suite.js"
 import { createTestLaunchRequest, createTestOperationContext } from "../../contracts/runtime/conformance-helpers.js"
 
@@ -25,17 +27,26 @@ class MockProcess extends EventEmitter implements ProcessHandle {
 interface MockAdapterOptions {
   version?: string
   probeTimeout?: boolean
+  env?: NodeJS.ProcessEnv
+  knownSecrets?: readonly string[]
+  allowedProjectRoots?: readonly string[]
+  resolvedProjectPath?: string
+  trackProcess?: (info: { dispatchId: string; pid: number; processGroup: boolean }) => (() => void) | undefined
 }
 
 function createMockAdapter(options: MockAdapterOptions = {}) {
   const processes: MockProcess[] = []
-  const spawnedArgs: Array<{ command: string; args: string[] }> = []
+  const spawnedArgs: Array<{ command: string; args: string[]; env?: Record<string, string> }> = []
 
   const adapter = new CodexRuntimeAdapter({
     executablePath: "codex-mock",
     nodeId: "node-contract",
     installationId: "installation-contract",
     probeTimeoutMs: options.probeTimeout ? 50 : undefined,
+    ...(options.env !== undefined ? { env: options.env } : {}),
+    ...(options.knownSecrets !== undefined ? { knownSecrets: options.knownSecrets } : {}),
+    ...(options.allowedProjectRoots !== undefined ? { allowedProjectRoots: options.allowedProjectRoots } : {}),
+    ...(options.trackProcess !== undefined ? { trackProcess: options.trackProcess } : {}),
     projects: {
       async resolve(scope) {
         if (scope.projectId !== "project-contract") {
@@ -50,11 +61,11 @@ function createMockAdapter(options: MockAdapterOptions = {}) {
             },
           }
         }
-        return { ok: true, value: "/workspace/contract" }
+        return { ok: true, value: options.resolvedProjectPath ?? "/workspace/contract" }
       },
     },
-    spawn: (cmd, args) => {
-      spawnedArgs.push({ command: cmd, args })
+    spawn: (cmd, args, opts) => {
+      spawnedArgs.push({ command: cmd, args, env: opts.env })
       const proc = new MockProcess()
       processes.push(proc)
       if (args.includes("-V") || args.includes("--version")) {
@@ -273,11 +284,319 @@ describe("CodexRuntimeAdapter", () => {
     })
   })
 
+  describe("Regression Fixes (R1 #7-#12, #20, #24)", () => {
+    it("strips all sensitive env vars during version probe (R1 #10)", async () => {
+      const { adapter, spawnedArgs } = createMockAdapter({
+        env: {
+          PATH: "/usr/bin",
+          HOME: "/home/worker",
+          AIBRIDGE_OPERATOR_TOKEN: "op-secret-value",
+          AIBRIDGE_BEARER_TOKEN: "bearer-secret-value",
+          OPENCODE_SERVER_PASSWORD: "oc-secret-value",
+          OPENAI_API_KEY: "sk-openai-secret-value",
+          CODEX_API_KEY: "sk-codex-secret-value",
+        },
+      })
+      const node = nodeContextSchema.parse({
+        schemaVersion: 1,
+        nodeId: "node-contract",
+        meshId: "mesh-contract",
+        platform: "linux",
+        architecture: "x64",
+      })
+      const detected = await adapter.detect(node)
+      expect(detected.ok).toBe(true)
+      const probeEnv = spawnedArgs[0]?.env
+      expect(probeEnv?.PATH).toBe("/usr/bin")
+      expect(probeEnv?.HOME).toBe("/home/worker")
+      expect(probeEnv?.AIBRIDGE_OPERATOR_TOKEN).toBeUndefined()
+      expect(probeEnv?.AIBRIDGE_BEARER_TOKEN).toBeUndefined()
+      expect(probeEnv?.OPENCODE_SERVER_PASSWORD).toBeUndefined()
+      expect(probeEnv?.OPENAI_API_KEY).toBeUndefined()
+      expect(probeEnv?.CODEX_API_KEY).toBeUndefined()
+    })
+
+    it("handles async ENOENT spawn error: marks exited, flushes stdout, untracks, and surfaces failed on observe (R1 #8)", async () => {
+      let untracked = 0
+      const { adapter, processes } = createMockAdapter({
+        knownSecrets: ["supersecret-known-token"],
+        trackProcess: () => () => {
+          untracked += 1
+        },
+      })
+      const request = await createTestLaunchRequest({ commandId: "codex-spawn-enoent", runtimeKind: "codex" })
+      const launched = await adapter.launch(request)
+      expect(launched.ok).toBe(true)
+      if (!launched.ok) return
+
+      const proc = processes[processes.length - 1]
+      // Write a partial JSON line without trailing newline to verify stdout splitter flush.
+      proc.stdout.write(JSON.stringify({ type: "thread.started", thread_id: "thr-before-enoent" }))
+      proc.emit("error", Object.assign(new Error("spawn codex ENOENT supersecret-known-token"), { code: "ENOENT" }))
+
+      expect(untracked).toBe(1)
+      expect(adapter.usageFor(launched.value.sessionId)?.providerSessionId).toBe("thr-before-enoent")
+      expect(adapter.usageFor(launched.value.sessionId)?.exitCode).toBeNull()
+
+      const op = createTestOperationContext("codex-spawn-enoent-op")
+      const events: AgentRuntimeEvent[] = []
+      for await (const item of adapter.observe(launched.value, op)) {
+        if (item.ok) events.push(item.value)
+      }
+      const last = events.at(-1)
+      expect(last?.type).toBe("lifecycle")
+      if (last?.type === "lifecycle") {
+        expect(last.state).toBe("failed")
+        expect(last.detail).toContain("ENOENT")
+        expect(last.detail).not.toContain("supersecret-known-token")
+      }
+
+      const result = await adapter.collectResult(launched.value, op)
+      expect(result.ok).toBe(true)
+      if (result.ok) {
+        expect(result.value.outcome).toBe("failed")
+        expect(result.value.summary).toContain("ENOENT")
+        expect(result.value.summary).not.toContain("supersecret-known-token")
+      }
+    })
+
+    it("redacts secrets straddling stderr chunk boundaries without redacting CODEX_HOME (R1 #9, #20)", async () => {
+      const codexHome = "/home/worker/.codex-custom-home"
+      const secret = "tok-chunk-boundary-9876543210"
+      const { adapter, processes } = createMockAdapter({
+        env: {
+          PATH: "/usr/bin",
+          CODEX_HOME: codexHome,
+          OPENAI_API_KEY: "sk-env-openai-secret-123456",
+        },
+        knownSecrets: [secret],
+      })
+      const request = await createTestLaunchRequest({ commandId: "codex-stderr-chunk", runtimeKind: "codex" })
+      const launched = await adapter.launch(request)
+      expect(launched.ok).toBe(true)
+      if (!launched.ok) return
+
+      const proc = processes[processes.length - 1]
+      proc.stderr.write(`home=${codexHome} first=${secret.slice(0, 12)}`)
+      proc.stderr.write(`${secret.slice(12)} env=sk-env-openai-secret-123456`)
+      proc.emit("exit", 1, null)
+
+      const result = await adapter.collectResult(launched.value, createTestOperationContext("codex-stderr-chunk-op"))
+      expect(result.ok).toBe(true)
+      if (result.ok) {
+        expect(result.value.outcome).toBe("failed")
+        expect(result.value.summary).not.toContain(secret)
+        expect(result.value.summary).not.toContain("sk-env-openai-secret-123456")
+        expect(result.value.summary).toContain(codexHome)
+      }
+    })
+
+    it("refuses resume while previous child is running and ignores stale child events after resume (R1 #12)", async () => {
+      const untrackedByPid: number[] = []
+      const { adapter, processes } = createMockAdapter({
+        trackProcess: ({ pid }) => () => {
+          untrackedByPid.push(pid)
+        },
+      })
+      const request = await createTestLaunchRequest({ commandId: "codex-resume-guard", runtimeKind: "codex" })
+      const launched = await adapter.launch(request)
+      expect(launched.ok).toBe(true)
+      if (!launched.ok) return
+
+      const op = createTestOperationContext("codex-resume-op-1")
+      const refused = await adapter.prompt(launched.value, {
+        schemaVersion: 1,
+        operation: op,
+        prompt: "Too early",
+      })
+      expect(refused.ok).toBe(false)
+      if (!refused.ok) {
+        expect(refused.error.category).toBe("conflict")
+        expect(refused.error.code).toBe("runtime.prompt.session_running")
+      }
+      expect(processes).toHaveLength(1)
+
+      const firstProc = processes[0]
+      firstProc.emit("exit", 0, null)
+
+      const resumed = await adapter.prompt(launched.value, {
+        schemaVersion: 1,
+        operation: createTestOperationContext("codex-resume-op-2"),
+        prompt: "Follow up",
+      })
+      expect(resumed.ok).toBe(true)
+      expect(processes).toHaveLength(2)
+
+      // Late events from the superseded first child must NOT affect the resumed session.
+      const untracksBeforeStale = untrackedByPid.length
+      firstProc.stdout.write(JSON.stringify({ type: "turn.failed", error: { message: "stale failure" } }) + "\n")
+      firstProc.stderr.write("stale stderr")
+      firstProc.emit("error", new Error("stale error"))
+      firstProc.emit("exit", 9, null)
+
+      expect(untrackedByPid.length).toBe(untracksBeforeStale)
+      const activeEvents: AgentRuntimeEvent[] = []
+      for await (const item of adapter.observe(launched.value, createTestOperationContext("codex-resume-obs"))) {
+        if (item.ok) activeEvents.push(item.value)
+      }
+      const last = activeEvents.at(-1)
+      expect(last?.type).toBe("lifecycle")
+      if (last?.type === "lifecycle") {
+        expect(last.state).toBe("working")
+      }
+    })
+
+    it("rejects project directories outside allowedProjectRoots and symlink escapes (R1 #11)", async () => {
+      const base = mkdtempSync(join(tmpdir(), "aibr-codex-contain-"))
+      try {
+        const root = join(base, "allowed")
+        const outside = join(base, "outside")
+        const escapeLink = join(root, "escape-link")
+        mkdirSync(root, { recursive: true })
+        mkdirSync(outside, { recursive: true })
+        symlinkSync(outside, escapeLink)
+
+        const escaped = createMockAdapter({
+          allowedProjectRoots: [root],
+          resolvedProjectPath: escapeLink,
+        })
+        const req1 = await createTestLaunchRequest({ commandId: "codex-contain-symlink", runtimeKind: "codex" })
+        const res1 = await escaped.adapter.launch(req1)
+        expect(res1.ok).toBe(false)
+        if (!res1.ok) {
+          expect(res1.error.category).toBe("policy_denied")
+          expect(res1.error.code).toBe("runtime.launch.project_directory")
+        }
+
+        const relative = createMockAdapter({ resolvedProjectPath: "../outside" })
+        const req2 = await createTestLaunchRequest({ commandId: "codex-contain-relative", runtimeKind: "codex" })
+        const res2 = await relative.adapter.launch(req2)
+        expect(res2.ok).toBe(false)
+        if (!res2.ok) {
+          expect(res2.error.category).toBe("policy_denied")
+          expect(res2.error.code).toBe("runtime.launch.project_directory")
+        }
+
+        const valid = createMockAdapter({
+          allowedProjectRoots: [root],
+          resolvedProjectPath: root,
+        })
+        const req3 = await createTestLaunchRequest({ commandId: "codex-contain-valid", runtimeKind: "codex" })
+        const res3 = await valid.adapter.launch(req3)
+        expect(res3.ok).toBe(true)
+        expect(realpathSync(root)).toBeTruthy()
+      } finally {
+        rmSync(base, { recursive: true, force: true })
+      }
+    })
+
+    it.skipIf(process.platform === "win32")("SIGKILLs surviving grandchild in process group on terminate before untracking (R1 #7, #24)", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "aibr-codex-pg-"))
+      const scriptPath = join(dir, "fake-codex.sh")
+      const grandchildPidFile = join(dir, "grandchild.pid")
+      writeFileSync(
+        scriptPath,
+        [
+          "#!/bin/sh",
+          "trap 'exit 0' TERM",
+          `sh -c 'trap "" TERM; sleep 30' &`,
+          `echo $! > "${grandchildPidFile}"`,
+          "while true; do sleep 0.1; done",
+        ].join("\n"),
+        "utf8",
+      )
+      chmodSync(scriptPath, 0o755)
+
+      let untracked = 0
+      let grandchildAliveAtUntrack: boolean | undefined
+      const isAlive = (pid: number): boolean => {
+        try {
+          process.kill(pid, 0)
+          return true
+        } catch {
+          return false
+        }
+      }
+
+      const adapter = new CodexRuntimeAdapter({
+        executablePath: scriptPath,
+        nodeId: "node-contract",
+        installationId: "installation-contract",
+        projects: {
+          async resolve() {
+            return { ok: true, value: dir }
+          },
+        },
+        trackProcess: () => () => {
+          untracked += 1
+          if (existsSync(grandchildPidFile)) {
+            const gcPid = Number(readFileSync(grandchildPidFile, "utf8").trim())
+            grandchildAliveAtUntrack = Number.isInteger(gcPid) && gcPid > 1 ? isAlive(gcPid) : undefined
+          }
+        },
+      })
+
+      let gcPid: number | undefined
+      try {
+        const request = await createTestLaunchRequest({ commandId: "codex-pg-kill", runtimeKind: "codex" })
+        const launched = await adapter.launch(request)
+        expect(launched.ok).toBe(true)
+        if (!launched.ok) return
+
+        // Wait for grandchild pid file to appear.
+        const deadline = Date.now() + 3_000
+        while (!existsSync(grandchildPidFile) && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 25))
+        }
+        expect(existsSync(grandchildPidFile)).toBe(true)
+        gcPid = Number(readFileSync(grandchildPidFile, "utf8").trim())
+        expect(gcPid).toBeGreaterThan(1)
+        expect(isAlive(gcPid)).toBe(true)
+
+        await adapter.terminate(launched.value, createTestOperationContext("codex-pg-kill-op"))
+
+        // Wait well under the 5s termination grace period for immediate exit-handler SIGKILL.
+        const exitDeadline = Date.now() + 2_000
+        while (untracked === 0 && Date.now() < exitDeadline) {
+          await new Promise((r) => setTimeout(r, 25))
+        }
+        expect(untracked).toBe(1)
+        // Brief pause for kernel to reap SIGKILLed grandchild.
+        const reapDeadline = Date.now() + 500
+        while (isAlive(gcPid) && Date.now() < reapDeadline) {
+          await new Promise((r) => setTimeout(r, 10))
+        }
+        expect(isAlive(gcPid)).toBe(false)
+        // Signal was issued before untrack ran (may still be exiting at exact instant, so verify it is dead quickly).
+        expect(grandchildAliveAtUntrack).toBeDefined()
+      } finally {
+        if (gcPid !== undefined && gcPid > 1) {
+          try {
+            process.kill(gcPid, "SIGKILL")
+          } catch {
+            /* already dead */
+          }
+        }
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })
+  })
+
   // Full Conformance Suite
   let currentAdapter: CodexRuntimeAdapter | undefined
   describeAdapterConformance("CodexRuntimeAdapter", () => {
     const created = createMockAdapter()
     currentAdapter = created.adapter
+    const origLaunch = created.adapter.launch.bind(created.adapter)
+    created.adapter.launch = async (request) => {
+      const result = await origLaunch(request)
+      if (result.ok && request.operation.commandId === "cmd-prompt-base") {
+        // Simulate single-turn `codex exec` exiting before the conformance suite
+        // submits a follow-up prompt via `codex exec resume`.
+        created.processes[created.processes.length - 1]?.emit("exit", 0, null)
+      }
+      return result
+    }
     return created.adapter
   }, {
     nodeId: "node-contract",

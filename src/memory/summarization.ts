@@ -58,6 +58,7 @@ import { addMismatch, shortTextSchema, textSchema } from "../memory/primitives.j
 import type { MemoryRecordV2 } from "../memory/record.js"
 import { proposeMemoryRecord } from "../memory/record.js"
 import type { Sensitivity } from "../memory/ontology.js"
+import type { AppendMemoryInput } from "../memory/ports.js"
 
 /** 4 KiB. A handoff summary longer than this is a transcript, not a summary. */
 export const MAX_SUMMARY_CHARACTERS = 4_096
@@ -151,6 +152,100 @@ export const handoffPacketSchema = z
   })
 
 export type HandoffPacket = z.infer<typeof handoffPacketSchema>
+export type HandoffPacketInput = z.input<typeof handoffPacketSchema>
+
+export interface HandoffAppendMetadata {
+  /** Additional redacted source references (e.g. artifact paths) stored under `sourceReferences`. */
+  readonly sourceReferences?: readonly string[]
+  /** Optional confidence score recorded in `detail`. */
+  readonly confidence?: number
+  /** Optional redaction provenance recorded on the memory record. */
+  readonly redaction?: MemoryRecordV2["redaction"]
+}
+
+const MAX_EXTRA_SOURCE_REFERENCES = 32
+const MAX_SOURCE_REFERENCE_ID_LENGTH = 4_096
+
+/**
+ * Validate a handoff packet and build an `AppendMemoryInput` without a
+ * caller-supplied `memoryId`, so `MemoryRepository.append()` derives the id
+ * from the record's content key.
+ */
+export function buildHandoffAppendInput(
+  packetInput: HandoffPacketInput,
+  author: Actor,
+  createdAt: string,
+  metadata?: HandoffAppendMetadata,
+): Result<AppendMemoryInput> {
+  const packet = handoffPacketSchema.safeParse(packetInput)
+  if (!packet.success) {
+    return {
+      ok: false,
+      error: createContractError("validation", "memory.handoff_invalid", "The handoff packet does not match the handoff contract"),
+    }
+  }
+
+  const value = packet.data
+  const detail: Record<string, unknown> = {
+    toRoleId: value.toRoleId,
+    // A LABEL, not the actor object. `payload.detail` is depth-1 scalar by
+    // contract (see `memoryDetailSchema` in `record.ts`) precisely so it
+    // cannot become a place to hide a structure nothing inspects, and an
+    // `Actor` is a structure. The record's own `author` already carries
+    // the sender, so this is the *display* form for a renderer that wants
+    // to say "from session-1" without a second identity lookup.
+    ...(value.fromActor ? { fromActorLabel: actorLabel(value.fromActor) } : {}),
+    ...(value.prerequisites ? { prerequisites: value.prerequisites } : {}),
+    ...(value.unresolved ? { unresolved: value.unresolved } : {}),
+    ...(value.sensitivityReason ? { sensitivityReason: value.sensitivityReason } : {}),
+    ...(metadata?.confidence !== undefined && Number.isFinite(metadata.confidence)
+      ? { confidence: metadata.confidence }
+      : {}),
+  }
+
+  const sourceReferences: { namespace: string; id: string }[] = []
+  const seenSourceKeys = new Set<string>()
+  const addSourceReference = (namespace: string, id: string): void => {
+    const boundedId = id.slice(0, MAX_SOURCE_REFERENCE_ID_LENGTH)
+    if (boundedId.length === 0) return
+    const key = `${namespace}\0${boundedId}`
+    if (seenSourceKeys.has(key)) return
+    seenSourceKeys.add(key)
+    sourceReferences.push({ namespace, id: boundedId })
+  }
+
+  addSourceReference("handoff.packet", `${value.runId}/${value.taskId}`)
+  for (const artifactId of value.artifacts ?? []) {
+    addSourceReference("artifact.reference", artifactId)
+  }
+  let extraCount = 0
+  for (const ref of metadata?.sourceReferences ?? []) {
+    if (extraCount >= MAX_EXTRA_SOURCE_REFERENCES) break
+    const trimmed = ref.trim()
+    if (trimmed.length === 0) continue
+    const before = sourceReferences.length
+    addSourceReference("handoff.reference", trimmed)
+    if (sourceReferences.length > before) extraCount += 1
+  }
+
+  return {
+    ok: true,
+    value: {
+      projectId: value.projectId,
+      kind: "handoff",
+      scope: { kind: "task", runId: value.runId, taskId: value.taskId },
+      author,
+      createdAt,
+      content: value.summary,
+      detail,
+      ...(value.artifacts ? { artifactReferences: value.artifacts } : {}),
+      sensitivity: value.sensitivity,
+      retention: "run",
+      ...(metadata?.redaction ? { redaction: metadata.redaction } : {}),
+      sourceReferences,
+    },
+  }
+}
 
 /**
  * Turn a packet into a memory record.
@@ -165,47 +260,36 @@ export function handoffToMemoryRecord(input: {
   createdAt: string
   redaction?: MemoryRecordV2["redaction"]
 }): Result<MemoryRecordV2> {
-  const packet = handoffPacketSchema.safeParse(input.packet)
-  if (!packet.success) {
-    return {
-      ok: false,
-      error: createContractError("validation", "memory.handoff_invalid", "The handoff packet does not match the handoff contract"),
-    }
-  }
+  const built = buildHandoffAppendInput(
+    input.packet,
+    input.author,
+    input.createdAt,
+    input.redaction ? { redaction: input.redaction } : undefined,
+  )
+  if (!built.ok) return built
 
-  const value = packet.data
+  const appendInput = built.value
+  const scope = appendInput.scope
+  const memoryId =
+    scope.kind === "task" ? `handoff_${scope.runId}_${scope.taskId}` : `handoff_${input.packet.runId}_${input.packet.taskId}`
+
   try {
     return {
       ok: true,
       value: proposeMemoryRecord({
-        memoryId: `handoff_${value.runId}_${value.taskId}`,
-        projectId: value.projectId,
-        kind: "handoff",
-        scope: { kind: "task", runId: value.runId, taskId: value.taskId },
-        author: input.author,
-        createdAt: input.createdAt,
-        content: value.summary,
-        detail: {
-          toRoleId: value.toRoleId,
-          // A LABEL, not the actor object. `payload.detail` is depth-1 scalar by
-          // contract (see `memoryDetailSchema` in `record.ts`) precisely so it
-          // cannot become a place to hide a structure nothing inspects, and an
-          // `Actor` is a structure. The record's own `author` already carries
-          // the sender, so this is the *display* form for a renderer that wants
-          // to say "from session-1" without a second identity lookup.
-          ...(value.fromActor ? { fromActorLabel: actorLabel(value.fromActor) } : {}),
-          ...(value.prerequisites ? { prerequisites: value.prerequisites } : {}),
-          ...(value.unresolved ? { unresolved: value.unresolved } : {}),
-          ...(value.sensitivityReason ? { sensitivityReason: value.sensitivityReason } : {}),
-        },
-        ...(value.artifacts ? { artifactReferences: value.artifacts } : {}),
-        sensitivity: value.sensitivity,
-        retention: "run",
-        ...(input.redaction ? { redaction: input.redaction } : {}),
-        sourceReferences: [
-          { namespace: "handoff.packet", id: `${value.runId}/${value.taskId}` },
-          ...(value.artifacts ?? []).map((artifactId) => ({ namespace: "artifact.reference", id: artifactId })),
-        ],
+        memoryId,
+        projectId: appendInput.projectId,
+        kind: appendInput.kind,
+        scope,
+        author: appendInput.author,
+        createdAt: appendInput.createdAt,
+        content: appendInput.content,
+        ...(appendInput.detail ? { detail: appendInput.detail } : {}),
+        ...(appendInput.artifactReferences ? { artifactReferences: [...appendInput.artifactReferences] } : {}),
+        sensitivity: appendInput.sensitivity ?? "public_to_project",
+        retention: appendInput.retention ?? "run",
+        ...(appendInput.redaction ? { redaction: appendInput.redaction } : {}),
+        ...(appendInput.sourceReferences ? { sourceReferences: [...appendInput.sourceReferences] } : {}),
       }),
     }
   } catch (error) {

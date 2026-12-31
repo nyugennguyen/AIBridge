@@ -1,7 +1,7 @@
 # Integrations Guide
 
 > **Status:** Current  
-> **Applies to:** AIBridge 3.2.0  
+> **Applies to:** AIBridge 3.3.0  
 > **Owner:** Maintainers  
 
 AIBridge integrates distributed agent runtimes, presentation substrates, and private networking layers into a unified orchestration mesh. This guide details integrations with OpenCode, Claude Code, Codex, and Tailscale.
@@ -28,7 +28,7 @@ AIBridge intercepts OpenCode permission requests and evaluates them against the 
 AIBridge supports heterogeneous agent runtimes through normalized adapter interfaces:
 
 - **Claude Code Adapter ([ADR 0005](../adr/0005-claude-code-runtime-adapter.md)):** Provides non-interactive process supervision, prompt framing, output redaction, and tool capability intersection for Anthropic's Claude Code CLI.
-- **Codex Adapter ([ADR 0006](../adr/0006-codex-runtime-adapter.md)):** Coordinates OpenAI Codex models, managing sub-agent role dispatching and JSON-RPC protocol translation.
+- **Codex Adapter ([ADR 0006](../adr/0006-codex-runtime-adapter.md)):** Coordinates OpenAI Codex models, managing sub-agent role dispatching and JSON-RPC protocol translation. See [Codex Conformance Reference](../reference/codex-conformance.md) for conformance details.
 
 All runtimes execute within the strict capability envelope:
 $$\text{allowed} \cap \text{roleAllowed} \cap \neg\text{denied}$$
@@ -37,7 +37,13 @@ $$\text{allowed} \cap \text{roleAllowed} \cap \neg\text{denied}$$
 
 ## 3. Operator Interface (Herdr and `aibr tui` removed)
 
-The Herdr workspace backend was removed in 3.1.1 and the `aibr tui` stub in 3.2.0 (ADR 0014). Claude Code ([Claude Code as Orchestrator](claude-code-orchestrator.md)) and Antigravity ([Antigravity as Orchestrator](antigravity-orchestrator.md)) with the AIBridge plugin dispatch and follow jobs. The operator actions that must stay outside the orchestrator run on the worker with the CLI:
+The Herdr workspace backend was removed in 3.1.1 and the `aibr tui` stub in 3.2.0 (ADR 0014). Supported orchestrators dispatch and follow jobs via MCP and the `aibridge-dispatch` skill:
+- [Claude Code as Orchestrator](claude-code-orchestrator.md)
+- [Antigravity as Orchestrator](antigravity-orchestrator.md)
+- [Codex as Orchestrator](codex-orchestrator.md)
+- [OpenCode as Orchestrator](opencode-orchestrator.md)
+
+The operator actions that must stay outside the orchestrator run on the worker with the CLI:
 
 ```bash
 aibr jobs pending --profile <name>

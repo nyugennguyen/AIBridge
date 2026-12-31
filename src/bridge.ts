@@ -1,15 +1,22 @@
 import { join } from "node:path"
+import { startEgressOutboxDrain } from "./callback/reporter.js"
+import { resolveAcceptJobs } from "./config/schemas.js"
 import { createRuntime, type RuntimeOptions } from "./ingress/runtime.js"
 import { FileApprovalLedger } from "./jobs/approval-ledger.js"
+import { FileDispatchLedger } from "./jobs/dispatch-ledger.js"
+import { DEFAULT_WORKER_LOST_SECONDS, startWorkerLostWatchdog } from "./jobs/worker-lost-watchdog.js"
+import { createProjectMemoryRepository } from "./memory/handoff-writer.js"
+import { createWakeDispatcher } from "./wake/dispatcher.js"
+import { WakeOutboxStore } from "./wake/outbox.js"
+import { assertOrchestratorBindSafe } from "./security/bind-policy.js"
 import { createApp, type AppDependencies } from "./server/app.js"
 import type { FastifyInstance } from "fastify"
 import { ShadowIngressMirror } from "./server/shadow.js"
 import type { BridgeConfig } from "./config/types.js"
 import type { JobManager } from "./jobs/manager.js"
-import { reconcileJobsAfterRestart, relaunchJobs, startPeriodicSweep, type RestartReconcileResult } from "./jobs/reconcile.js"
-import { relaunchClaudeJob } from "./server/routes/claude-dispatch.js"
+import { reconcileJobsAfterRestart, startPeriodicSweep, type RestartReconcileResult } from "./jobs/reconcile.js"
+import { relaunchRunnerJobs } from "./server/routes/claude-dispatch.js"
 import { acquireStateLock } from "./host/state-lock.js"
-import { relaunchOpencodeJobs } from "./server/routes/opencode-dispatch.js"
 import { FilePeerStore } from "./pairing/peer-store.js"
 import { createRequestIdentityGuard } from "./pairing/verifier.js"
 import { createPairingAcceptor } from "./pairing/service.js"
@@ -29,6 +36,8 @@ export interface BridgeOptions extends RuntimeOptions {
   readonly profileName?: string
   /** Period of the deadline sweep while the bridge runs. Default 60 s; tests shorten it. */
   readonly sweepIntervalMs?: number
+  /** Period of the background egress outbox drain loop. Default 5 s; tests shorten it. */
+  readonly egressDrainIntervalMs?: number
   /** The bridge log (`aibr serve` passes its file logger): job cancels are recorded here with the caller. */
   readonly log?: AppDependencies["log"]
 }
@@ -67,75 +76,113 @@ export async function startBridge(options: BridgeOptions): Promise<BridgeInstanc
 }
 
 async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeInstance> {
-  const runtime = await createRuntime(options)
-
-  // `ingress_mode` decides who owns the socket, so it also decides whether this
-  // process must mirror what it admits. Setting it to "router" is the operator
-  // declaring an intent to cut over, and cutting over without a measured
-  // divergence record is how a two-tier validation contract quietly becomes a
-  // one-tier one: `--shadow-mode` stays available for measuring "engine" too.
-  const ingressMode = runtime.config.bridge.ingress_mode
-  const shadowMirror =
-    options.shadowMode || ingressMode === "router"
-      ? new ShadowIngressMirror(runtime.config)
-      : undefined
-
-  // Phase 3 (ADR 0012): node identity for /trigger and /report, and the
-  // worker side of pairing. Both read `<stateDir>/identity/` per request, so a
-  // pairing or revocation made by `aibr enroll` takes effect without a restart.
-  // No /enroll in router mode (the router owns the listener) or on an
-  // orchestrator (it is the joining side).
-  const requestIdentity = createRequestIdentityGuard({
-    mode: runtime.config.security.request_signing ?? "off",
-    peers: new FilePeerStore(options.stateDir),
-  })
-  const pairing =
-    ingressMode === "engine" && runtime.config.role !== "orchestrator"
-      ? createPairingAcceptor({
-          config: runtime.config,
-          configPath: options.configPath,
-          stateDir: options.stateDir,
-          bearerToken: options.bearerToken,
-          ...(options.log !== undefined ? { log: options.log } : {}),
-        })
-      : undefined
-
-  const appDependencies: AppDependencies = {
-    requestIdentity,
-    ...(pairing !== undefined ? { pairing } : {}),
-    config: runtime.config,
-    bearerToken: options.bearerToken,
-    // The operator credential authorizes the operator routes (`aibr approve`,
-    // reject, kill switch) and reading any job; peer bearer credentials do not.
-    // Sourced from options first so tests can inject it, env second (the same
-    // channel as the other runtime secrets). Absent -> authority fail-closed.
-    operatorToken: options.operatorToken ?? process.env.AIBRIDGE_OPERATOR_TOKEN ?? null,
-    jobManager: runtime.jobManager,
-    opencodeClient: runtime.opencodeClient,
-    callbackReporter: runtime.callbackReporter,
-    taskGraphSyncer: runtime.taskGraphSyncer,
-    monitorSession: runtime.monitorSession,
-    // Present only when `runtime.kind` is `claude`; the OpenCode client above
-    // is then an inert stand-in that is never contacted.
-    ...(runtime.claudeJobRunner ? { claudeJobRunner: runtime.claudeJobRunner } : {}),
-    ...(runtime.repoWorkspaces ? { repoWorkspaces: runtime.repoWorkspaces } : {}),
-    // Approval requests, operator decisions and kill-switch use (ADR 0013).
-    approvalLedger: new FileApprovalLedger(join(options.stateDir, "approvals.jsonl")),
-    reportTerminalJob: runtime.reportTerminalJob,
+  const runtime = await createRuntime({
+    ...options,
     ...(options.profileName !== undefined ? { profileName: options.profileName } : {}),
-    ...(options.log !== undefined ? { log: options.log } : {}),
-    shadowMirror,
+  })
+  let app: FastifyInstance
+  let shadowMirror: ShadowIngressMirror | undefined
+  let ingressMode: "engine" | "router"
+  let appDependencies: AppDependencies
+  const dispatchLedger = new FileDispatchLedger(options.stateDir)
+  const memoryRepository = createProjectMemoryRepository(options.stateDir)
+  const wakeOutbox = new WakeOutboxStore(join(options.stateDir, "wake_outbox.db"))
+  let wakeDispatcher: ReturnType<typeof createWakeDispatcher>
+  try {
+    assertOrchestratorBindSafe(runtime.config)
+
+    // `ingress_mode` decides who owns the socket, so it also decides whether this
+    // process must mirror what it admits. Setting it to "router" is the operator
+    // declaring an intent to cut over, and cutting over without a measured
+    // divergence record is how a two-tier validation contract quietly becomes a
+    // one-tier one: `--shadow-mode` stays available for measuring "engine" too.
+    ingressMode = runtime.config.bridge.ingress_mode
+    shadowMirror =
+      options.shadowMode || ingressMode === "router"
+        ? new ShadowIngressMirror(runtime.config)
+        : undefined
+
+    // Phase 3 (ADR 0012): node identity for /trigger and /report, and the
+    // worker side of pairing. Both read `<stateDir>/identity/` per request, so a
+    // pairing or revocation made by `aibr enroll` takes effect without a restart.
+    // No /enroll in router mode (the router owns the listener) or on an
+    // orchestrator (it is the joining side).
+    const requestIdentity = createRequestIdentityGuard({
+      mode: runtime.config.security.request_signing ?? "off",
+      peers: new FilePeerStore(options.stateDir),
+    })
+    const pairing =
+      ingressMode === "engine" && resolveAcceptJobs(runtime.config)
+        ? createPairingAcceptor({
+            config: runtime.config,
+            configPath: options.configPath,
+            stateDir: options.stateDir,
+            bearerToken: options.bearerToken,
+            ...(options.log !== undefined ? { log: options.log } : {}),
+          })
+        : undefined
+
+    wakeDispatcher = createWakeDispatcher({
+      stateDir: options.stateDir,
+      config: runtime.config,
+      outbox: wakeOutbox,
+      ...(options.log !== undefined ? { logger: options.log } : {}),
+    })
+
+    appDependencies = {
+      requestIdentity,
+      ...(pairing !== undefined ? { pairing } : {}),
+      config: runtime.config,
+      bearerToken: options.bearerToken,
+      // The operator credential authorizes the operator routes (`aibr approve`,
+      // reject, kill switch) and reading any job; peer bearer credentials do not.
+      // Sourced from options first so tests can inject it, env second (the same
+      // channel as the other runtime secrets). Absent -> authority fail-closed.
+      operatorToken: options.operatorToken ?? process.env.AIBRIDGE_OPERATOR_TOKEN ?? null,
+      jobManager: runtime.jobManager,
+      opencodeClient: runtime.opencodeClient,
+      callbackReporter: runtime.callbackReporter,
+      taskGraphSyncer: runtime.taskGraphSyncer,
+      monitorSession: runtime.monitorSession,
+      // Present only when `runtime.kind` is `claude`; the OpenCode client above
+      // is then an inert stand-in that is never contacted.
+      ...(runtime.claudeJobRunner ? { claudeJobRunner: runtime.claudeJobRunner } : {}),
+      ...(runtime.jobRunner ? { jobRunner: runtime.jobRunner } : {}),
+      ...(runtime.repoWorkspaces ? { repoWorkspaces: runtime.repoWorkspaces } : {}),
+      // Approval requests, operator decisions and kill-switch use (ADR 0013).
+      approvalLedger: new FileApprovalLedger(join(options.stateDir, "approvals.jsonl")),
+      dispatchLedger,
+      onDispatchEventApplied: (entry, event) => wakeDispatcher.enqueueFromEvent(entry, event),
+      onReportApplied: (entry, report) => wakeDispatcher.enqueueFromReport(entry, report),
+      memoryRepository,
+      installedRuntimes: runtime.installedRuntimes,
+      reportTerminalJob: runtime.reportTerminalJob,
+      ...(options.profileName !== undefined ? { profileName: options.profileName } : {}),
+      ...(options.log !== undefined ? { log: options.log } : {}),
+      shadowMirror,
+    }
+    app = createApp(appDependencies)
+  } catch (error) {
+    wakeOutbox.close()
+    runtime.eventStore?.close()
+    throw error
   }
-  const app = createApp(appDependencies)
+  app.addHook("onClose", async () => {
+    runtime.eventStore?.close()
+  })
 
   // Claude Code and script steps lead their own process groups, so a Ctrl-C
   // in `aibr start --foreground` or the service manager's stop signal no
   // longer reaches them: on close the bridge stops them (whole groups), and
   // each job is failed and reported by its own monitor.
   const claudeJobRunner = runtime.claudeJobRunner
-  if (claudeJobRunner !== undefined) {
+  const jobRunner = runtime.jobRunner
+  if (claudeJobRunner !== undefined || jobRunner !== undefined) {
     app.addHook("preClose", async () => {
-      await claudeJobRunner.stopAll(STOPPED_BY_BRIDGE_SHUTDOWN, SHUTDOWN_STOP_WAIT_MS)
+      await Promise.all([
+        claudeJobRunner?.stopAll(STOPPED_BY_BRIDGE_SHUTDOWN, SHUTDOWN_STOP_WAIT_MS),
+        jobRunner?.stopAll(STOPPED_BY_BRIDGE_SHUTDOWN, SHUTDOWN_STOP_WAIT_MS),
+      ])
     })
   }
 
@@ -151,7 +198,8 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
       jobManager: runtime.jobManager,
       config: runtime.config,
       taskGraphSyncer: runtime.taskGraphSyncer,
-      ...(runtime.config.runtime.kind === "opencode"
+      ...(runtime.config.runtime.kind === "opencode" ||
+      runtime.config.projects.some((project) => project.runtime?.kind === "opencode")
         ? { abortOpencodeSession: (sessionId: string) => runtime.opencodeClient.abortSession(sessionId) }
         : {}),
     })
@@ -160,10 +208,8 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
     }
     // Awaited: every cleared job is launched (or failed and reported) before
     // the bridge serves, so a new trigger never races a relaunch for a slot.
-    if (runtime.config.runtime.kind === "claude") {
-      await relaunchJobs(reconciled.relaunch, (job) => relaunchClaudeJob(job, appDependencies))
-    } else {
-      await relaunchOpencodeJobs(reconciled.relaunch, { ...appDependencies, reportTerminalJob: runtime.reportTerminalJob })
+    if (reconciled.relaunch.length > 0) {
+      await relaunchRunnerJobs(reconciled.relaunch, { ...appDependencies, reportTerminalJob: runtime.reportTerminalJob })
     }
     restartReconcile = reconciled
 
@@ -180,6 +226,25 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
       void runtime.reportTerminalJob(job)
     }
   }
+  const stopEgressDrain = startEgressOutboxDrain({
+    callbackReporter: runtime.callbackReporter,
+    bearerToken: options.bearerToken,
+    ...(options.egressDrainIntervalMs !== undefined ? { intervalMs: options.egressDrainIntervalMs } : {}),
+  })
+  const stopWakeDispatcher = wakeDispatcher.start()
+  const stopWatchdog = startWorkerLostWatchdog({
+    ledger: dispatchLedger,
+    thresholdMs: (runtime.config.timeouts.worker_lost_seconds ?? DEFAULT_WORKER_LOST_SECONDS) * 1000,
+    onWorkerLost: (entry) => wakeDispatcher.enqueueFromWorkerLost(entry),
+    ...(options.log !== undefined ? { logger: options.log } : {}),
+  })
+  app.addHook("onClose", async () => {
+    stopWatchdog()
+    stopWakeDispatcher()
+    stopEgressDrain()
+    wakeOutbox.close()
+  })
+
   for (const job of callbackRetries) {
     void runtime.reportTerminalJob(job)
   }

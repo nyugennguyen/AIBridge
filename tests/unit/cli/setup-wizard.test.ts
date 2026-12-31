@@ -128,6 +128,7 @@ function makeFakeProcessRunner(params?: {
   tmux?: boolean
   opencode?: boolean
   claude?: boolean
+  codex?: boolean
   agy?: boolean
   tailscale?: boolean
   tailscaleIp?: string
@@ -140,6 +141,7 @@ function makeFakeProcessRunner(params?: {
   // Absent by default, so the runtime is auto-detected as opencode and the
   // runtime question is not asked: the queues below stay about what they test.
   const claude = params?.claude ?? false
+  const codex = params?.codex ?? false
   const agy = params?.agy ?? false
   const tailscale = params?.tailscale ?? true
   const tsIp = params?.tailscaleIp ?? "100.64.0.1"
@@ -152,6 +154,7 @@ function makeFakeProcessRunner(params?: {
       if (cmd === "which tmux") return { exitCode: tmux ? 0 : 1, stdout: "", stderr: "" }
       if (cmd === "which opencode") return { exitCode: opencode ? 0 : 1, stdout: "", stderr: "" }
       if (cmd === "which claude") return { exitCode: claude ? 0 : 1, stdout: "", stderr: "" }
+      if (cmd === "which codex") return { exitCode: codex ? 0 : 1, stdout: "", stderr: "" }
       if (cmd === "which agy") return { exitCode: agy ? 0 : 1, stdout: "", stderr: "" }
       if (cmd === "which tailscale") return { exitCode: tailscale ? 0 : 1, stdout: "", stderr: "" }
       if (argv[0] === "git" && argv.includes("--show-toplevel")) {
@@ -286,7 +289,8 @@ describe("runSetupWizard", () => {
     const savedConfig = fileOps.writtenConfigs[CONFIG("dev")]
     expect(savedConfig).toBeDefined()
     expect(savedConfig?.agent_id).toBe("my-agent")
-    expect(savedConfig?.role).toBe("worker")
+    expect(savedConfig?.accept_jobs).toBe(true)
+    expect(savedConfig).not.toHaveProperty("role")
     expect(savedConfig?.runtime).toEqual({ kind: "opencode" })
     // Ports were not asked (no --advanced): the defaults are written.
     expect(savedConfig?.bridge).toMatchObject({ port: 8787 })
@@ -656,12 +660,12 @@ describe("question defaults (M1)", () => {
 // ── Roles and runtimes ─────────────────────────────────────────────────
 
 describe("node role and runtime", () => {
-  it("orchestrator: checks only claude + tailscale, asks no OpenCode questions, writes no unit", async () => {
+  it("orchestrator: checks only claude + tailscale, asks no OpenCode questions, writes accept_jobs: false and offers daemon", async () => {
     const calls: string[] = []
     const { outcome, fileOps, prompter, daemon } = await runWizard(
       {
-        inputs: ["orch", "orchestrator", "", "", "", ""],
-        confirms: [""],
+        inputs: ["orch", "no", "", "", "", ""],
+        confirms: ["", "n"],
       },
       { processRunner: makeFakeProcessRunner({ tmux: false, opencode: false, claude: true, calls }) },
     )
@@ -670,7 +674,7 @@ describe("node role and runtime", () => {
     if (outcome.kind !== "persisted") return
     expect(outcome.role).toBe("orchestrator")
     expect(outcome.runtime).toBeNull()
-    expect(outcome.daemon).toBeUndefined()
+    expect(outcome.daemon).toBeDefined()
     expect(daemon.installs).toHaveLength(0)
     // Preflight never looked for tmux or opencode.
     expect(calls).toContain("which claude")
@@ -679,7 +683,8 @@ describe("node role and runtime", () => {
     expect(prompter.secrets).toEqual([])
 
     const saved = fileOps.writtenConfigs[CONFIG("orch")]!
-    expect(saved.role).toBe("orchestrator")
+    expect(saved.accept_jobs).toBe(false)
+    expect(saved).not.toHaveProperty("role")
     expect(saved).not.toHaveProperty("runtime")
     // The opencode block is still written so the current schema parses.
     expect(saved.opencode).toMatchObject({ server_port: 4096 })
@@ -697,8 +702,8 @@ describe("node role and runtime", () => {
     const seen: { code: string; agentId: string }[] = []
     const { outcome, fileOps, prompter, output } = await runWizard(
       {
-        inputs: ["orch", "orchestrator", "", "aibr1-somecode", ""],
-        confirms: [""],
+        inputs: ["orch", "no", "", "aibr1-somecode", ""],
+        confirms: ["", "n"],
       },
       {
         processRunner: makeFakeProcessRunner({ tmux: false, opencode: false, claude: true }),
@@ -723,8 +728,8 @@ describe("node role and runtime", () => {
   it("orchestrator: a failed pairing falls back to discovery", async () => {
     const { outcome, output } = await runWizard(
       {
-        inputs: ["orch", "orchestrator", "", "aibr1-bad", "", ""],
-        confirms: [""],
+        inputs: ["orch", "no", "", "aibr1-bad", "", ""],
+        confirms: ["", "n"],
       },
       {
         processRunner: makeFakeProcessRunner({ tmux: false, opencode: false, claude: true }),
@@ -779,14 +784,14 @@ describe("node role and runtime", () => {
       { processRunner: makeFakeProcessRunner({ claude: true }) },
     )
 
-    expect(prompter.inputs[2]).toBe("Agent runtime for jobs on this node — opencode or claude [opencode]:")
+    expect(prompter.inputs[2]).toBe("Agent runtime for jobs on this node — opencode, claude, or codex [opencode]:")
     expect(fileOps.writtenConfigs[CONFIG("w")]?.runtime).toEqual({ kind: "claude" })
   })
 
   it("both: requires the runtime, claude or agy, and tailscale (not tmux)", async () => {
     const { outcome } = await runWizard(
-      { inputs: ["b", "both"], confirms: [] },
-      { processRunner: makeFakeProcessRunner({ claude: false, agy: false, opencode: true }) },
+      { inputs: ["b"], confirms: [] },
+      { quickstart: { role: "both" }, processRunner: makeFakeProcessRunner({ claude: false, agy: false, opencode: true }) },
     )
 
     expect(outcome.kind).toBe("blocked")
@@ -794,15 +799,15 @@ describe("node role and runtime", () => {
     expect(outcome.reason).toBe("Prerequisites missing: claude|agy")
   })
 
-  it("re-prompts on an unknown role", async () => {
+  it("re-prompts on an unknown accept_jobs answer", async () => {
     const { outcome, output } = await runWizard({
-      inputs: ["dev", "manager", "w", "", "", "", "/mock/path", "", ""],
+      inputs: ["dev", "manager", "yes", "", "", "", "/mock/path", "", ""],
       secrets: ["oc"],
       confirms: ["", "n"],
     })
 
     expect(outcome.kind).toBe("persisted")
-    expect(output).toContain('"manager" is not a role')
+    expect(output).toContain('"manager" is not valid')
   })
 })
 
@@ -1729,9 +1734,9 @@ describe("Step 4 — discovery proposes, the operator enrols", () => {
 
     expect(prompter.inputs).toEqual([
       "Enter profile name [default]:",
-      // The config path is no longer asked (`--config` overrides it); the node
-      // role is asked in its place, before preflight.
-      expect.stringContaining("Node role"),
+      // The config path is no longer asked (`--config` overrides it); whether
+      // this node accepts jobs is asked in its place, before preflight.
+      expect.stringContaining("accept jobs"),
       expect.stringContaining("Bearer authentication"),
       expect.stringContaining("Press Enter to continue"),
       "Enter agent ID [default]:",

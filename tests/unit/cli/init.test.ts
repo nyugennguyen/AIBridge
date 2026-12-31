@@ -214,27 +214,27 @@ describe("runInitCommand", () => {
     expect(h.text()).toContain('aibr send staging "')
   })
 
-  it("an orchestrator is asked for the worker's code, never adopts its token, and starts nothing", async () => {
+  it("an orchestrator is asked for the worker's code, adopts token on fresh profile, and starts its bridge", async () => {
     const h = harness({ answers: ["CODE-2"], role: "orchestrator" })
     expect(await runInitCommand(["--role", "orchestrator"], h.deps)).toBe(0)
     expect(h.prompter.asked[0]).toContain("Pairing code from the worker")
-    expect(h.calls).toEqual(["setup", "join"])
-    expect(h.joins).toEqual([{ code: "CODE-2", adopt: false }])
+    expect(h.calls).toEqual(["setup", "join", "start"])
+    expect(h.joins).toEqual([{ code: "CODE-2", adopt: true }])
     expect(h.text()).toContain("aibr plugin install claude")
     expect(h.text()).toContain("aibr plugin install antigravity")
   })
 
-  it("an orchestrator may skip pairing with Enter", async () => {
+  it("an orchestrator may skip pairing with Enter and still starts its bridge", async () => {
     const h = harness({ answers: [""], role: "orchestrator" })
     expect(await runInitCommand([], h.deps)).toBe(0)
-    expect(h.calls).toEqual(["setup"])
+    expect(h.calls).toEqual(["setup", "start"])
   })
 
-  it("--new on an orchestrator explains that it joins a worker's network", async () => {
+  it("--new on an orchestrator explains that it joins a worker's network and still starts its bridge", async () => {
     const h = harness({ role: "orchestrator" })
     expect(await runInitCommand(["--new"], h.deps)).toBe(0)
-    expect(h.calls).toEqual(["setup"])
-    expect(h.text()).toContain("An orchestrator joins a worker's network")
+    expect(h.calls).toEqual(["setup", "start"])
+    expect(h.text()).toContain("accept_jobs: false joins a worker's network")
   })
 
   it("a failed join exits 1, but the bridge is still started", async () => {
@@ -340,13 +340,14 @@ class TestFileOps implements SetupFileOps {
   }
 }
 
-function runner(params: { opencode?: boolean; claude?: boolean; gitToplevel?: string; dnsName?: string } = {}): ProcessRunner {
+function runner(params: { opencode?: boolean; claude?: boolean; codex?: boolean; gitToplevel?: string; dnsName?: string } = {}): ProcessRunner {
   return {
     async exec(argv) {
       const cmd = argv.join(" ")
       if (cmd === "which tmux" || cmd === "which tailscale") return { exitCode: 0, stdout: "", stderr: "" }
       if (cmd === "which opencode") return { exitCode: params.opencode ?? true ? 0 : 1, stdout: "", stderr: "" }
       if (cmd === "which claude") return { exitCode: params.claude ?? false ? 0 : 1, stdout: "", stderr: "" }
+      if (cmd === "which codex") return { exitCode: params.codex ?? false ? 0 : 1, stdout: "", stderr: "" }
       if (argv[0] === "git" && argv.includes("--show-toplevel")) {
         return params.gitToplevel !== undefined ? { exitCode: 0, stdout: params.gitToplevel, stderr: "" } : { exitCode: 128, stdout: "", stderr: "" }
       }
@@ -396,14 +397,15 @@ async function quickWizard(opts: {
 }
 
 describe("setup wizard, quickstart mode (aibr init questions 1–3)", () => {
-  it("asks only the role and the project (runtime auto-detected), and saves without a Save? question", async () => {
+  it("asks only accept_jobs and the project (runtime auto-detected), and saves without a Save? question", async () => {
     const { outcome, prompter, fileOps, output } = await quickWizard({ answers: ["", ""] })
     expect(outcome.kind).toBe("persisted")
     expect(prompter.asked).toHaveLength(2)
-    expect(prompter.asked[0]).toContain("Node role")
+    expect(prompter.asked[0]).toContain("accept jobs")
     expect(prompter.asked[1]).toBe("Enter project path [/mock/work/repo]:")
     const config = fileOps.writtenConfigs[`${HOME}/.config/aibridge/dev/config.json`]
-    expect(config).toMatchObject({ agent_id: "dev", role: "worker", projects: [{ path: "/mock/work/repo" }] })
+    expect(config).toMatchObject({ agent_id: "dev", accept_jobs: true, projects: [{ path: "/mock/work/repo" }] })
+    expect(config).not.toHaveProperty("role")
     const token = fileOps.writtenSecrets[`${HOME}/.local/share/aibridge/dev/secrets/bearer_token`]
     expect(token).toMatch(/^[0-9a-f]{64}$/)
     expect(output).not.toContain(token!)
@@ -420,7 +422,7 @@ describe("setup wizard, quickstart mode (aibr init questions 1–3)", () => {
     })
     expect(outcome.kind).toBe("persisted")
     expect(prompter.asked).toHaveLength(3)
-    expect(prompter.asked[1]).toContain("opencode or claude")
+    expect(prompter.asked[1]).toContain("opencode, claude, or codex")
     expect(fileOps.writtenConfigs[`${HOME}/.config/aibridge/dev/config.json`]?.runtime).toMatchObject({ kind: "claude" })
   })
 

@@ -200,10 +200,20 @@ describe("POST /trigger with runtime.kind claude", () => {
     expect(h.spawns).toHaveLength(0)
   })
 
-  it("answers 501 for depends_on instead of accepting work it cannot unblock", async () => {
+  it("validates depends_on now that runner-backed runtimes support blocking dependencies", async () => {
     const h = await harness()
-    const response = await post(h, { capability: "investigate", depends_on: ["job_0"] })
-    expect(response.statusCode).toBe(501)
+    const missing = await post(h, { capability: "investigate", depends_on: ["job_0"] })
+    expect(missing.statusCode).toBe(400)
+    expect(missing.json().error).toContain("Dependency job not found")
+
+    const blocked = await post(h, {
+      job_id: "job_dep_remote",
+      capability: "investigate",
+      depends_on: [{ agent_id: "dev-main", job_id: "up_1" }],
+    })
+    expect(blocked.statusCode).toBe(202)
+    expect(blocked.json().status).toBe("blocked")
+    expect(h.spawns).toHaveLength(0)
   })
 
   it("launches investigate under its profile plus the safety floor, completes, reports denials as findings", async () => {
@@ -350,6 +360,7 @@ describe("POST /trigger with runtime.kind claude", () => {
     const response = await h.app.inject({ method: "GET", url: "/health" })
     expect(response.json()).toEqual({
       ok: true,
+      accept_jobs: true,
       runtime: "claude",
       agent_id: "test-vps",
       capabilities: ["deploy", "fix-on-branch", "investigate", "no-such-profile", "slow"],
@@ -359,13 +370,13 @@ describe("POST /trigger with runtime.kind claude", () => {
 })
 
 describe("POST /trigger with the default opencode runtime", () => {
-  it("still checks OpenCode health, creates a session and answers with opencode_session_id", async () => {
+  it("still checks OpenCode health, creates a session and answers with opencode_session_id alongside runtime_session_id", async () => {
     const opencode = new CountingOpencodeClient()
     const { app } = await buildTestApp({ opencodeClient: opencode })
     const response = await app.inject({ method: "POST", url: "/trigger", headers: { authorization: "Bearer secret" }, payload: validTrigger() })
     expect(response.statusCode).toBe(202)
     expect(response.json().opencode_session_id).toBe("ses_1")
-    expect(response.json()).not.toHaveProperty("runtime_session_id")
+    expect(response.json().runtime_session_id).toBe("ses_1")
     expect(opencode.healthCalls).toBe(1)
   })
 

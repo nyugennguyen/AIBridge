@@ -190,6 +190,7 @@ export async function defaultDoctor(argv: readonly string[], host: QuickstartHos
   const service = await serviceCommandDeps(host)
   const { BunPlatformInspector } = await import("../host/runtime.js")
   const { BridgeTools, defaultBridgeToolDeps } = await import("../mcp/bridge-tools.js")
+  const { discoverInstalledRuntimes } = await import("../runtime/discovery.js")
   const report = await buildDoctorReport(
     profile,
     {
@@ -201,9 +202,16 @@ export async function defaultDoctor(argv: readonly string[], host: QuickstartHos
           const raw = await readConfig(`${resolveProfilePaths(p).configDir}/config.json`)
           const parsed = bridgeConfigSchema.safeParse(raw)
           if (!parsed.success) return null
+          const { resolveAcceptJobs } = await import("../config/schemas.js")
+          const acceptJobs = resolveAcceptJobs(parsed.data)
+          const hasLegacyRole = typeof raw === "object" && raw !== null && "role" in raw && typeof raw.role === "string"
           return {
             role: parsed.data.role,
-            runtime: parsed.data.role === "orchestrator" ? null : parsed.data.runtime.kind,
+            acceptJobs,
+            hasLegacyRole,
+            bridgeHost: parsed.data.bridge.host,
+            requestSigning: parsed.data.security.request_signing ?? "off",
+            runtime: acceptJobs ? parsed.data.runtime.kind : null,
             agentId: parsed.data.agent_id,
             agents: parsed.data.agents.map((a) => ({ id: a.id, url: a.url })),
             allowedSources: parsed.data.security.allowed_sources.map((s) => s.source_agent_id),
@@ -215,6 +223,7 @@ export async function defaultDoctor(argv: readonly string[], host: QuickstartHos
       statusFacts: (p) => gatherStatusFacts(p, service),
       ping: (p, target) => new BridgeTools(defaultBridgeToolDeps(), p).ping(target),
       linger: () => lingerEnabled({ runner: run, env: process.env }),
+      discoverRuntimes: () => discoverInstalledRuntimes({ nodeId: profile }),
     },
     { ping },
   )

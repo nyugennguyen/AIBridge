@@ -52,7 +52,7 @@ describe("bridge.ingress_mode", () => {
   })
 
   it("mirrors ingress as soon as the router is declared the owner", async () => {
-    const config = testConfig()
+    const { capability_profiles: _profiles, ...config } = testConfig()
     config.bridge.ingress_mode = "router"
 
     const bridge = await bridgeFor(config)

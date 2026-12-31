@@ -23,6 +23,8 @@ import { JobManager as RealJobManager } from "../../src/jobs/manager.js"
 import { JsonFileJobStore } from "../../src/jobs/store.js"
 import { CallbackReporter } from "../../src/callback/reporter.js"
 import type { OpencodeClient, OpencodeEvent, PermissionDecision, SessionStatus } from "../../src/opencode/types.js"
+import { JobRunner } from "../../src/runtime/job-runner.js"
+import { createOpencodeDriver } from "../../src/runtime/opencode-driver.js"
 import type { TaskEntry, TaskGraphSyncer } from "../../src/tasks/types.js"
 
 // ── Local fixtures ────────────────────────────────────────────────────────
@@ -58,6 +60,9 @@ function wizardConfigWithPeerEnrolled(): BridgeConfig {
     },
     permissions: { default_response: "reject", allow_tools: ["read"], require_plan_approval_for_tools: ["bash"] },
     projects: [{ id: "app", path: "/srv/apps/app", capabilities: ["analysis"] }],
+    capability_profiles: {
+      analysis: { requires_approval: false, opencode: { allow_tools: ["read"] } },
+    },
     agents: [{ id: "bravo-agent", url: "http://100.64.0.2:8787", capabilities: ["analysis"] }],
     timeouts: { default_job_seconds: 60, callback_retry_attempts: 1 },
     planning: { plan_annotator_enabled: true, require_approval_for: ["deployment"] },
@@ -123,18 +128,28 @@ async function buildApp(config: BridgeConfig) {
   const jobManager: JobManager = new RealJobManager(
     new JsonFileJobStore(await mkdtemp(join(tmpdir(), "aibr-discovery-enrolment-"))),
   )
+  const opencodeClient = new LocalFakeOpencodeClient()
+  const taskGraphSyncer = new LocalFakeTaskGraphSyncer()
+  const jobRunner = new JobRunner({
+    config,
+    jobManager,
+    taskGraphSyncer,
+    drivers: { opencode: createOpencodeDriver({ client: opencodeClient, pollIntervalMs: 10 }) },
+    reportTerminalJob: async () => undefined,
+  })
   const dependencies: AppDependencies = {
     config,
     bearerToken: "secret",
     jobManager,
-    opencodeClient: new LocalFakeOpencodeClient(),
+    opencodeClient,
     callbackReporter: new CallbackReporter({
       attempts: 1,
       baseDelayMs: 1,
       fetcher: async () => new Response(null, { status: 200 }),
     }),
     monitorSession: async () => undefined,
-    taskGraphSyncer: new LocalFakeTaskGraphSyncer(),
+    taskGraphSyncer,
+    jobRunner,
   }
   return createApp(dependencies)
 }

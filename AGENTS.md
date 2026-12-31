@@ -1,6 +1,6 @@
 # AIBridge - Agent Instructions
 
-Job dispatch between agent machines (Claude Code and OpenCode workers today, Codex planned) over a Tailscale network: signed requests, operator approval on the worker, and a durable outbox for reports. Claude Code with the AIBridge plugin is the operator interface (ADR 0014).
+Job dispatch between agent machines (Claude Code, OpenCode, and Codex workers) over a Tailscale network: signed requests, operator approval on the worker, signed status pushes, durable orchestrator wakes, and a durable outbox for reports. Claude Code, Antigravity, Codex, or OpenCode acts as the orchestrator over MCP; human-only approvals stay in the `aibr` CLI on the worker (ADRs 0014, 0015, 0019).
 
 ## Commands
 
@@ -40,29 +40,36 @@ The system dispatches jobs between machines. **Claude Code (or another MCP-capab
 ```
 src/
   cli.ts, cli/       - `aibr` commands: init, doctor, ping, send, start/stop/serve, logs, approve,
-                       enroll, plugin, mcp, update, setup wizard, verify, discover
+                       enroll, plugin, mcp, update, setup wizard, verify, discover, jobs/job/cancel/attach
   index.ts, bridge.ts- Bridge process entry point and wiring (`createApp()` dependencies)
   server/            - Fastify HTTP bridge (port 8787): routes trigger, report, jobs, job-api
-                       (list, events, cancel), operator (approve/reject), health, enroll;
-                       claude-dispatch and opencode-dispatch
-  jobs/              - JobManager, JsonFileJobStore (`<stateDir>/jobs/`), job event log
-                       (`<sha256(id)>.events.jsonl`, `JobEventLog`), cancel, approval ledger,
-                       report handling
-  runtime/           - Claude Code job runner and adapter, OpenCode adapter, repo-workspace
-                       (job pinned to repo@sha in its own git worktree), script runner,
-                       result sanitizer
+                       (list, events, cancel), job-events-ingest (`POST /jobs/events`), operator
+                       (approve/reject), health, enroll; claude-dispatch (`opencode-dispatch.ts`
+                       retired in 3.3.0; all runtimes run on `JobRunner`)
+  jobs/              - JobManager, JsonFileJobStore (`<stateDir>/jobs/`), `SqliteJobEventLog`
+                       (`<stateDir>/events.sqlite` with one-time `*.events.jsonl` import),
+                       `FileDispatchLedger`, `display-state.ts`, `worker-lost-watchdog.ts`, cancel,
+                       approval ledger, report handling
+  runtime/           - Unified `JobRunner` + `ClaudeDriver`, `CodexDriver`, `OpenCodeDriver`,
+                       runtime `discovery.ts`, repo-workspace (job pinned to repo@sha in its own
+                       git worktree), script runner, result sanitizer
   opencode/          - OpenCode SDK client, session monitor, tool permission policy
-  security/          - Bearer auth, source authorization, project allowlists, operator token
+  security/          - Bearer auth, source authorization, project allowlists, operator token,
+                       orchestrator bind policy (`bind-policy.ts`)
   mesh/              - What is left of the mesh after 3.2.0 D4: `identity/` (ed25519 node keys,
                        peer key pins, request signing, replay guard), `protocol/{envelope,
                        bounds,identifiers}` (wire ids, replay window), `outbox/policy.ts`
                        (delivery backoff shared by the egress outbox, the ingress drainer and
                        the Rust router)
   pairing/           - `aibr enroll` pairing codes and peer store
-  mcp/               - `aibr mcp` MCP server (`bridge_*` tools); the Claude Code plugin in
-                       `plugins/aibridge` uses it
+  mcp/               - `aibr mcp` MCP server (`bridge_*` tools, channel wake notifications,
+                       Antigravity hook subcommands); orchestrator integrations in `plugins/`
+  wake/              - Durable wake outbox (`wake_outbox.db`), `WakeDispatcher`, local UDS IPC
+                       (`<stateDir>/mcp-wake/`), Antigravity `PreInvocation`/`PostToolUse` hooks
+  memory/            - Secret redaction (`redaction/`) and `/report` project memory handoff writer
+                       (`handoff-writer.ts` wired in 3.3.0); V3 workflow helpers remain unwired
   ingress/           - Router-mode drain worker (`aibr worker`) for the Rust router outbox
-  callback/          - `/report` reporter and durable egress outbox
+  callback/          - `/report` reporter, `StatusEventPusher`, and durable egress outbox
   planning/          - Plan approval provider
   config/            - Zod schemas (`schemas.ts`), inferred types (`types.ts`), profile loader
   host/              - Host probes, binary detection, service (launchd/systemd) generators, paths
@@ -70,9 +77,10 @@ src/
   tasks/             - Task file parser and syncer
   orchestration/     - What is left after 3.2.0 D5: the Zod schemas behind `contracts/v1`
                        (`schemas.ts`), identifiers, errors, digests, session transitions,
-                       role snapshot digests used by `runtime/binder.ts`, and the event
-                       store (`event-store/`, not yet wired; `sqlite-driver.ts` is shared
-                       with the egress outbox and the drain worker)
+                       role snapshot digests used by `runtime/binder.ts`, and `event-store/`
+                       (wired in 3.3.0 for job events via `SqliteJobEventLog` / `events.sqlite`;
+                       `sqlite-driver.ts` is shared with the egress outbox, wake outbox, and
+                       drain worker)
   notifications/     - Bus, store and payload types; not yet wired (V5, 3.5.0)
 ```
 
@@ -80,6 +88,7 @@ src/
 
 - `router/` is the optional ingress router (`aibr-router`), written in Rust for sub-millisecond commit-before-202 admission. It is enabled with `bridge.ingress_mode: "router"`; router mode admits on the bearer token only (no request signing, no Claude Code runtime).
 - *(The `aibr-ipc` and `aibr-pty` crates, `aibr-tui` and the TUI were removed in 3.1.1, ADR 0014.)*
+- **Local resource rule (CI-only Cargo builds):** Do **not** run `cargo build` or `cargo test` locally on low-RAM dev machines (`router/src/contracts.rs` is ~127k+ lines of generated `serde` derives, so `rustc` debug builds can spike 3.5–5+ GiB RSS and freeze the host). Leave Rust router compilation, testing, and error checking to GitHub Actions CI (`.github/workflows/ci.yml`). Only run `bun run generate:contracts` when Zod contract schemas change (it reuses the prebuilt `--release` `aibr-contract-gen` binary), and run TypeScript `build`, `typecheck`, and `bun test` commands sequentially on low-RAM hosts.
 
 ### Not yet wired
 
@@ -87,11 +96,11 @@ Code that is built and tested but not reachable from the entry points. Decisions
 
 | Path | Serves | Wire by | Delete by |
 |---|---|---|---|
-| `src/memory` (redaction is wired in 3.2.0) | V4 handoff, V3 project memory | 3.3.0 | 3.4.0 |
-| `src/orchestration/event-store` | V4 job event log (ADR 0003) | 3.3.0 | 3.4.0 |
-| `src/runtime/codex-adapter.ts`, `src/runtime/discovery.ts` | V1 Codex runtime | 3.3.0 | 3.4.0 |
+| `src/memory/workflow.ts`, `src/memory/index.ts`, `src/memory/redaction/corpus.ts`, `src/memory/redaction/index.ts` | V3 project memory | 3.4.0 | 3.5.0 |
 | `src/context` | V3 context snapshot | 3.4.0 | 3.5.0 |
 | `src/notifications` | V5 Discord and Telegram | 3.5.0 | 3.6.0 |
+
+Wired in 3.3.0 (meeting their 3.3.0 deadlines): `src/memory` handoff writing (`src/memory/handoff-writer.ts`), `src/orchestration/event-store` (`SqliteJobEventLog` / `events.sqlite`), `src/runtime/codex-adapter.ts`, and `src/runtime/discovery.ts`.
 
 Removed in 3.2.0 (blocks D1 to D5, ADR 0016): the orchestration kernel (coordinator, scheduler, projections, charter and roundtable runtime, policy evaluation and immutable core, legacy translation and migration, `POST /orchestration/*`) and the notification consumer in D5; the dead part of `src/mesh` (leases, inbox, registry, gateway, outbox transport, record families, fault harness, protocol negotiation) in D4 and D5; `src/rules` in D2; `src/budgets`, `src/workflows`, `src/simulation`, `src/routing`, `src/registry`, `src/sdk` and `src/upgrade` in D1. The design stays in the `archive/kernel-mesh-3.1.1` tag. `src/orchestration/schemas.ts` still holds the kernel's command, event, charter and roundtable schemas because `contracts/v1` is generated from it; nothing running uses those record types.
 
@@ -99,7 +108,7 @@ Removed in 3.2.0 (blocks D1 to D5, ADR 0016): the orchestration kernel (coordina
 
 - **ESM only**: `"type": "module"`. All local imports MUST use `.js` extension: `import { foo } from "./bar.js"`.
 - **Zod-first config**: Types are inferred from Zod schemas in `config/schemas.ts`, not hand-written. `config/types.ts` re-exports `z.infer<>` types.
-- **Job state is the JSON job store**: a job's lifecycle lives in `JsonFileJobStore` (`<stateDir>/jobs/`) and its event log; the approval ledger records approvals, decisions and kill-switch use (ADR 0013). The SQLite event store is not wired yet (V4).
+- **Job state is the JSON job store**: a job's lifecycle lives in `JsonFileJobStore` (`<stateDir>/jobs/`) and its event log now reads/writes through `SqliteJobEventLog` (`<stateDir>/events.sqlite`) with a one-time idempotent import of legacy `*.events.jsonl` files; the approval ledger records approvals, decisions and kill-switch use (ADR 0013).
 - **Humans approve**: no agent, peer or trigger field (e.g. `metadata.plan_status`) can approve a job; only an operator on the worker can (`aibr approve`, operator token, same-host check).
 - **Deterministic prompt binding**: the runtime adapters build the prompt and tool policy through `RoleBinder` (`src/runtime/binder.ts`): byte-identical output for the same inputs, digest-stamped. Capability envelopes are a strict intersection ($\text{allowed} \cap \text{roleAllowed} \cap \neg\text{denied}$, `computeCapabilityEnvelope`).
 - **Interface adapters**: External services (runtimes, network probes) are wrapped behind interfaces defined in `types.ts`. Tests use fakes.
@@ -141,7 +150,7 @@ Environment variables:
 - Process management: `aibr start` installs a per-profile user service (launchd `com.aibridge.<profile>` / systemd `aibridge-<profile>.service`) running `aibr serve`; `aibr start --foreground` runs the same in tmux for development; `aibr stop` stops both. Logs: `<stateDir>/logs/aibridge.log` (`aibr logs -f`).
 - Terminal supervision is tmux. The `terminal` config key was removed in 3.2.0 (a profile that still has it loads and warns).
 - Presentation: there is no TUI. Claude Code with the AIBridge plugin is the main interface; operator actions (`aibr jobs pending`, `aibr approve`, `aibr stop --all-jobs`, `aibr logs`) run on the worker. `aibr tui` was removed in 3.2.0.
-- Job state persisted as JSON files under `<stateDir>/jobs/` (by default `~/.local/state/aibridge/<profile>/jobs/` in profile deployments, or `.aibridge/jobs/` in local legacy dev runs). Each job's events (`GET /jobs/:id/events`) are appended next to it as `<sha256(id)>.events.jsonl`, redacted and capped per job; neither file is ever pruned.
+- Job state persisted as JSON files under `<stateDir>/jobs/` (by default `~/.local/state/aibridge/<profile>/jobs/` in profile deployments, or `.aibridge/jobs/` in local legacy dev runs). Each job's events (`GET /jobs/:id/events`) are persisted in `<stateDir>/events.sqlite` via `SqliteJobEventLog` (with a one-time import of legacy `<sha256(id)>.events.jsonl` files to `.imported`), redacted and capped per job; neither store is ever pruned.
 - Bridge port (8787) must be Tailscale-only. Never expose opencode serve publicly.
 - opencode serve defaults to port 4096 (`OPENCODE_PORT` or setup wizard prompt).
 

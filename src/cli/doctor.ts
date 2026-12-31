@@ -15,10 +15,12 @@
  * warnings: worth knowing, not failures.
  */
 import { resolveProfilePaths } from "../host/paths.js"
+import { isTailscaleOrLoopbackHost } from "../security/bind-policy.js"
 import type { VerifyCheck, VerifyReport } from "./verify.js"
 import type { ProfileStatus, StatusFacts } from "./service.js"
 import { decideStatus, healthUrl } from "./service.js"
 import type { PingOutcome } from "../mcp/bridge-tools.js"
+import type { InstalledRuntimeSummary } from "../runtime/discovery.js"
 
 export const DOCTOR_HELP = [
   "aibr doctor — check this node end to end, with a fix for every problem",
@@ -53,6 +55,10 @@ export interface DoctorReport {
 
 export interface DoctorConfigFacts {
   readonly role: "worker" | "orchestrator" | "both"
+  readonly acceptJobs?: boolean
+  readonly hasLegacyRole?: boolean
+  readonly bridgeHost?: string
+  readonly requestSigning?: "off" | "optional" | "required"
   readonly runtime: string | null
   readonly agentId: string
   readonly agents: readonly { readonly id: string; readonly url: string }[]
@@ -69,6 +75,8 @@ export interface DoctorDeps {
   readonly ping: (profile: string, target: string) => Promise<PingOutcome>
   /** systemd linger (Linux): `null` when it cannot be told or does not apply. */
   readonly linger?: () => Promise<boolean | null>
+  /** Optional probe of installed local runtime CLIs (`opencode`, `claude`, `codex`). */
+  readonly discoverRuntimes?: () => Promise<InstalledRuntimeSummary[]>
 }
 
 const PREREQ_FIX: Readonly<Record<string, Readonly<Record<string, string>>>> = {
@@ -76,6 +84,7 @@ const PREREQ_FIX: Readonly<Record<string, Readonly<Record<string, string>>>> = {
     tmux: "brew install tmux",
     tailscale: "brew install --cask tailscale   # then open Tailscale and sign in",
     claude: "npm install -g @anthropic-ai/claude-code",
+    codex: "Install Codex CLI: npm install -g @openai/codex",
     agy: "install Antigravity CLI (agy)",
     "claude|agy": "npm install -g @anthropic-ai/claude-code   # or install Antigravity CLI (agy)",
     opencode: "curl -fsSL https://opencode.ai/install | bash",
@@ -84,6 +93,7 @@ const PREREQ_FIX: Readonly<Record<string, Readonly<Record<string, string>>>> = {
     tmux: "sudo apt-get install -y tmux",
     tailscale: "curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up",
     claude: "npm install -g @anthropic-ai/claude-code",
+    codex: "Install Codex CLI: npm install -g @openai/codex",
     agy: "install Antigravity CLI (agy)",
     "claude|agy": "npm install -g @anthropic-ai/claude-code   # or install Antigravity CLI (agy)",
     opencode: "curl -fsSL https://opencode.ai/install | bash",
@@ -209,6 +219,55 @@ function hostOf(url: string | null): string | null {
   }
 }
 
+function formatRuntimeSummary(r: InstalledRuntimeSummary): string {
+  if (!r.available) return `${r.kind} (missing)`
+  return r.version !== undefined && r.version.length > 0 ? `${r.kind} (${r.version})` : r.kind
+}
+
+function runtimeCheckLine(
+  runtimes: readonly InstalledRuntimeSummary[],
+  acceptsJobs: boolean,
+  runtimeKind: string | null,
+  platform: string,
+): DoctorLine {
+  const summary = runtimes.length > 0 ? runtimes.map(formatRuntimeSummary).join(", ") : "none"
+  const fixTable = PREREQ_FIX[platform] ?? PREREQ_FIX.linux!
+  const hasOpencodeCli = runtimes.some((r) => r.kind === "opencode" && r.available)
+  const opencodeNote = hasOpencodeCli ? " (opencode CLI only; opencode serve is checked separately)" : ""
+
+  if (acceptsJobs && runtimeKind !== null) {
+    const configured = runtimes.find((r) => r.kind === runtimeKind)
+    if (configured?.available) {
+      return {
+        section: "node",
+        status: "pass",
+        message: `Installed runtimes: ${summary}${runtimeKind === "opencode" ? opencodeNote : ""}`,
+      }
+    }
+    return {
+      section: "node",
+      status: "warn",
+      message: `Installed runtimes: ${summary} — configured runtime "${runtimeKind}" not detected`,
+      fix: fixTable[runtimeKind] ?? `install ${runtimeKind}`,
+      ...(configured?.reason !== undefined ? { detail: configured.reason } : {}),
+    }
+  }
+
+  if (runtimes.some((r) => r.available)) {
+    return {
+      section: "node",
+      status: "pass",
+      message: `Installed runtimes: ${summary}${opencodeNote}`,
+    }
+  }
+  return {
+    section: "node",
+    status: "warn",
+    message: `Installed runtimes: ${summary} — no agent runtime CLI detected`,
+    fix: fixTable.claude ?? "install an agent runtime CLI (claude, codex, or opencode)",
+  }
+}
+
 export async function buildDoctorReport(
   profile: string,
   deps: DoctorDeps,
@@ -237,30 +296,68 @@ export async function buildDoctorReport(
     return finish(profile, lines)
   }
 
-  // 2. bridge: whichever of the service and tmux runs it, and /health.
-  let bridgeUp = config.role === "orchestrator"
-  if (config.role !== "orchestrator") {
+  const acceptsJobs = config.acceptJobs ?? config.role !== "orchestrator"
+  if (deps.discoverRuntimes !== undefined) {
     try {
-      const facts = await deps.statusFacts(profile)
-      const status = decideStatus(facts)
-      lines.push(statusLine(status, facts))
-      bridgeUp = status.kind === "healthy"
-      if (facts.service.running && facts.service.manager === "systemd" && deps.linger !== undefined && (await deps.linger()) === false) {
-        lines.push({
-          section: "bridge",
-          status: "warn",
-          message: "systemd stops this user service when you log out (linger is off)",
-          fix: `sudo loginctl enable-linger ${deps.env.USER ?? "$USER"}`,
-        })
-      }
+      const runtimes = await deps.discoverRuntimes()
+      lines.push(runtimeCheckLine(runtimes, acceptsJobs, config.runtime, deps.platform))
     } catch (error) {
-      lines.push({ section: "bridge", status: "fail", message: `Bridge status unknown: ${error instanceof Error ? error.message : String(error)}`, fix: `aibr status --profile ${profile}` })
+      lines.push({
+        section: "node",
+        status: "warn",
+        message: `Installed runtimes check failed: ${error instanceof Error ? error.message : String(error)}`,
+      })
     }
+  }
+  if (config.hasLegacyRole === true) {
+    lines.push({
+      section: "node",
+      status: "warn",
+      message: `Config uses deprecated "role" ("${config.role}"); replace it with "accept_jobs": ${acceptsJobs}`,
+      fix: `Set "accept_jobs": ${acceptsJobs} and remove "role" from profile "${profile}" config.json (or re-run aibr setup --profile ${profile})`,
+    })
+  }
+  if (!acceptsJobs) {
+    if (config.bridgeHost !== undefined && !isTailscaleOrLoopbackHost(config.bridgeHost)) {
+      lines.push({
+        section: "node",
+        status: "fail",
+        message: `accept_jobs: false bridge binds to "${config.bridgeHost}", which is outside Tailscale/loopback`,
+        fix: `aibr setup --profile ${profile}   # bind bridge.host to a Tailscale IP or 127.0.0.1`,
+      })
+    }
+    if (config.requestSigning !== undefined && config.requestSigning !== "required") {
+      lines.push({
+        section: "node",
+        status: "warn",
+        message: `accept_jobs: false node has security.request_signing="${config.requestSigning}"; "required" is recommended`,
+        fix: `Set "security.request_signing": "required" in profile "${profile}" config.json`,
+      })
+    }
+  }
+
+  // 2. bridge: whichever of the service and tmux runs it, and /health (every node runs aibr serve, ADR 0015).
+  let bridgeUp = false
+  try {
+    const facts = await deps.statusFacts(profile)
+    const status = decideStatus(facts)
+    lines.push(statusLine(status, facts))
+    bridgeUp = status.kind === "healthy"
+    if (facts.service.running && facts.service.manager === "systemd" && deps.linger !== undefined && (await deps.linger()) === false) {
+      lines.push({
+        section: "bridge",
+        status: "warn",
+        message: "systemd stops this user service when you log out (linger is off)",
+        fix: `sudo loginctl enable-linger ${deps.env.USER ?? "$USER"}`,
+      })
+    }
+  } catch (error) {
+    lines.push({ section: "bridge", status: "fail", message: `Bridge status unknown: ${error instanceof Error ? error.message : String(error)}`, fix: `aibr status --profile ${profile}` })
   }
 
   // 3. peers: a signed no-op job to every peer this node calls.
   if (config.agents.length === 0) {
-    if (config.role === "orchestrator") {
+    if (!acceptsJobs) {
       lines.push({
         section: "peers",
         status: "fail",
@@ -283,7 +380,7 @@ export async function buildDoctorReport(
     }
   } else if (options.ping === false) {
     for (const agent of config.agents) lines.push({ section: "peers", status: "skip", message: `ping ${agent.id}: skipped (--no-ping)` })
-  } else if (config.role !== "orchestrator" && !bridgeUp) {
+  } else if (!bridgeUp) {
     // A ping would still reach the peer, but its report could not come back.
     for (const agent of config.agents) {
       lines.push({ section: "peers", status: "skip", message: `ping ${agent.id}: skipped until this node's bridge runs` })

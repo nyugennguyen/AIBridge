@@ -22,13 +22,10 @@ same wizard in quickstart mode (`SetupWizardDeps.quickstart`).
 
 ## What `aibr init` asks
 
-1. **Role** — `worker` (runs jobs), `orchestrator` (Claude Code dispatches from here), `both`. Flag `--role`.
-2. **Runtime** — `opencode` / `claude`, only when both or neither is on `PATH`. Flag `--runtime`.
-3. **Project directory** (workers) — default: git root of the cwd; `$HOME`, `/` and ancestors of
-   `$HOME` are refused (`projectPathProblem`). Flag `--project`.
-4. **Network** — Enter = new network: a worker prints a one-time pairing code (30 min) for the
-   next machine; or paste a code to join (`aibr enroll join` code path, `src/cli/enroll.ts`).
-   Orchestrators are asked only for the code. Flags `--new` / `--join <code>`.
+1. **Accept jobs** — whether this machine accepts `/trigger` jobs from other nodes (`--accept-jobs` / `--no-accept-jobs`; deprecated `--role worker|orchestrator|both` is still accepted).
+2. **Runtime** — `opencode` / `claude`, only when both or neither is on `PATH` (`codex` workers can be configured via `runtime.kind: "codex"` or `projects[].runtime`). Flag `--runtime`.
+3. **Project directory** (workers) — default: git root of the cwd; `$HOME`, `/` and ancestors of `$HOME` are refused (`projectPathProblem`). Flag `--project`.
+4. **Network** — Enter = new network: prints a one-time pairing code (30 min) for the next machine; or paste a code to join (`aibr enroll join` code path, `src/cli/enroll.ts`). Orchestrator-only nodes (`--no-accept-jobs`) typically paste the worker's code with `--join <code>`. Flags `--new` / `--join <code>`.
 
 Defaults, never asked or shown: bearer token (CSPRNG, `0600`), OpenCode password, agent id
 (profile name; machine name for `default`), ports 8787/4096, `request_signing: "required"`.
@@ -45,10 +42,7 @@ aibr logs   -p <profile> -f           # ~/.local/state/aibridge/<p>/logs/aibridg
 aibr stop   -p <profile>              # unload + remove the unit, kill the tmux session
 ```
 
-The unit runs `aibr serve --profile <p>` by absolute path (`--with-opencode` for OpenCode
-workers), with the installing shell's `PATH`/XDG dirs and no secrets. Linux servers need
-`sudo loginctl enable-linger $USER` (doctor warns). Router mode (`bridge.ingress_mode: "router"`)
-runs `aibr worker --profile <p>` instead and is advanced/opt-in.
+Every node runs `aibr serve` in 3.3.0: on worker nodes (`accept_jobs: true`), the unit runs `aibr serve --profile <p>` by absolute path (`--with-opencode` for OpenCode workers), with the installing shell's `PATH`/XDG dirs and no secrets; on orchestrator-only nodes (`accept_jobs: false`, bound to Tailscale or loopback), `aibr serve` refuses `/trigger` (`409 node_not_accepting_jobs`) while accepting signed `POST /jobs/events` status pushes and `POST /report` callbacks to wake the session. Linux servers need `sudo loginctl enable-linger $USER` (doctor warns). Router mode (`bridge.ingress_mode: "router"`) runs `aibr worker --profile <p>` instead and is advanced/opt-in (OpenCode workers only).
 
 ## Proving it works
 

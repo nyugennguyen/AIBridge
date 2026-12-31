@@ -93,7 +93,7 @@ export interface StoredJobEvents {
  * The bounds, numbering, redaction and notification shared by every
  * implementation; subclasses store lines and load events.
  */
-abstract class BoundedJobEventLog implements JobEventLog {
+export abstract class BoundedJobEventLog implements JobEventLog {
   readonly #redact: (text: string) => string
   readonly #maxEvents: number
   readonly #maxBytes: number
@@ -262,6 +262,34 @@ function parseLine(line: string, jobId: string): JobEvent | undefined {
     if (
       parsed.job_id === jobId &&
       typeof parsed.seq === "number" &&
+      typeof parsed.at === "string" &&
+      typeof parsed.type === "string" &&
+      EVENT_TYPES.has(parsed.type) &&
+      parsed.data !== null &&
+      typeof parsed.data === "object"
+    ) {
+      return parsed as JobEvent
+    }
+  } catch {
+    // a partial line: skipped
+  }
+  return undefined
+}
+
+export function parseJobEventLine(line: string, jobId: string): JobEvent | undefined {
+  return parseLine(line, jobId)
+}
+
+export function parseAnyJobEventLine(line: string): JobEvent | undefined {
+  if (line.trim() === "") return undefined
+  try {
+    const parsed = JSON.parse(line) as Partial<JobEvent>
+    if (
+      typeof parsed.job_id === "string" &&
+      parsed.job_id.length > 0 &&
+      typeof parsed.seq === "number" &&
+      Number.isInteger(parsed.seq) &&
+      parsed.seq > 0 &&
       typeof parsed.at === "string" &&
       typeof parsed.type === "string" &&
       EVENT_TYPES.has(parsed.type) &&
@@ -446,11 +474,16 @@ export class InMemoryJobEventLog extends BoundedJobEventLog {
 }
 
 /** Appends without letting a failure reach the caller: the event log is advisory, never a reason to fail a job. */
-export async function appendJobEvent(log: JobEventLog | undefined, jobId: string, event: JobEventInput): Promise<void> {
-  if (log === undefined) return
+export async function appendJobEvent(
+  log: JobEventLog | undefined,
+  jobId: string,
+  event: JobEventInput,
+): Promise<JobEvent | undefined> {
+  if (log === undefined) return undefined
   try {
-    await log.append(jobId, event)
+    return await log.append(jobId, event)
   } catch {
     /* a lost event must not fail the job */
+    return undefined
   }
 }

@@ -61,8 +61,8 @@ export interface CliDeps {
   readonly runOperator?: (command: "approve" | "reject" | "jobs" | "stop", args: readonly string[]) => Promise<number>
   /** `aibr jobs|job|cancel|attach …` handler (tests inject a fake; default: src/cli/job-commands.ts). `aibr jobs pending` goes to `runOperator`. */
   readonly runJobs?: (command: "jobs" | "job" | "cancel" | "attach", args: readonly string[]) => Promise<number>
-  /** `aibr mcp serve|summary …` handler (tests inject a fake; default: src/cli/mcp.ts). */
-  readonly runMcp?: (sub: "serve" | "summary", args: readonly string[]) => Promise<number>
+  /** `aibr mcp serve|summary|pre-invocation|post-tool-use …` handler (tests inject a fake; default: src/cli/mcp.ts). */
+  readonly runMcp?: (sub: "serve" | "summary" | "pre-invocation" | "post-tool-use", args: readonly string[]) => Promise<number>
   /** Overridable for tests; defaults to `runEnrollCommand` (src/cli/enroll.ts). */
   readonly runEnroll?: (args: readonly string[]) => Promise<number>
   /**
@@ -303,7 +303,7 @@ function helpText(): string {
     "  update   Install the latest version from npm and restart running bridges",
     "  bundle   Generate diagnostic support bundle",
     "  plugin   Install/remove the AIBridge plugin (Claude Code, Antigravity)",
-    "  mcp      MCP server used by orchestrator plugins (serve, summary)",
+    "  mcp      MCP server used by orchestrator plugins (serve, summary, pre-invocation, post-tool-use)",
     "  discover List tailnet peers and probe their /health (read-only)",
     "  enroll   Pair nodes with a one-time code (issue, join, list, revoke)",
     "  approve  Approve a job held for operator approval (on the worker node)",
@@ -421,9 +421,9 @@ const COMMAND_HELP: Readonly<Record<string, readonly string[]>> = {
     `${PROG} plugin — manage the AIBridge plugin for Claude Code or Antigravity`,
     "",
     "Usage:",
-    `  ${PROG} plugin install <claude|antigravity>   [--scope user|project|local] [--marketplace bundled|github]`,
-    `  ${PROG} plugin uninstall <claude|antigravity> [--scope user|project|local]`,
-    `  ${PROG} plugin status <claude|antigravity>`,
+    `  ${PROG} plugin install <claude|antigravity|codex|opencode>   [--scope user|project|local] [--marketplace bundled|github]`,
+    `  ${PROG} plugin uninstall <claude|antigravity|codex|opencode> [--scope user|project|local]`,
+    `  ${PROG} plugin status <claude|antigravity|codex|opencode>`,
     "",
     "Uses the official `claude plugin` or `agy plugin` CLI; never edits ~/.claude or ~/.gemini files directly.",
     "Antigravity uses --scope user and the bundled plugin directory (`plugins/antigravity/aibridge`).",
@@ -434,8 +434,10 @@ const COMMAND_HELP: Readonly<Record<string, readonly string[]>> = {
     `${PROG} mcp — stdio MCP server for orchestrator plugins`,
     "",
     "Usage:",
-    `  ${PROG} mcp serve   [--profile <name>]                             MCP over stdin/stdout (started by the client)`,
-    `  ${PROG} mcp summary [--profile <name>] [--format text|antigravity] one-shot peer/job summary (SessionStart hook)`,
+    `  ${PROG} mcp serve          [--profile <name>]                             MCP over stdin/stdout (started by the client)`,
+    `  ${PROG} mcp summary        [--profile <name>] [--format text|antigravity] one-shot peer/job summary (SessionStart hook)`,
+    `  ${PROG} mcp pre-invocation [--profile <name>]                             PreInvocation wake hook (stdin/stdout protojson)`,
+    `  ${PROG} mcp post-tool-use  [--profile <name>]                             PostToolUse session binding hook (stdin JSON)`,
     "",
     "Profile resolution: --profile, then AIBR_PROFILE, then the only profile on disk.",
     "",
@@ -815,9 +817,22 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<Cl
     }
     const sub = rest[0]
     const mcp = await import("./cli/mcp.js")
-    const run = deps.runMcp ?? (async (s: string, a: readonly string[]) => (s === "serve" ? mcp.runMcpServe(a) : mcp.runMcpSummary(a)))
-    if (sub !== "serve" && sub !== "summary") {
-      deps.writer(`Error: unknown mcp subcommand "${sub ?? ""}" (expected serve or summary)\n`)
+    const run =
+      deps.runMcp ??
+      (async (s: "serve" | "summary" | "pre-invocation" | "post-tool-use", a: readonly string[]) => {
+        switch (s) {
+          case "serve":
+            return mcp.runMcpServe(a)
+          case "summary":
+            return mcp.runMcpSummary(a)
+          case "pre-invocation":
+            return mcp.runMcpPreInvocation(a)
+          case "post-tool-use":
+            return mcp.runMcpPostToolUse(a)
+        }
+      })
+    if (sub !== "serve" && sub !== "summary" && sub !== "pre-invocation" && sub !== "post-tool-use") {
+      deps.writer(`Error: unknown mcp subcommand "${sub ?? ""}" (expected serve or summary; also pre-invocation, post-tool-use)\n`)
       return 64
     }
     return toExitCode(await run(sub, rest.slice(1)))
@@ -1303,8 +1318,9 @@ async function createRealDeps(): Promise<CliDeps> {
       // A Claude profile has no `opencode` block (it is optional in the schema
       // for runtime.kind "claude"), so neither the port nor the window exist.
       const opencode = config.opencode as Record<string, unknown> | undefined
-      const runtimeKind: "opencode" | "claude" =
-        (config.runtime as { kind?: unknown } | undefined)?.kind === "claude" ? "claude" : "opencode"
+      const rawRuntime = (config.runtime as { kind?: unknown } | undefined)?.kind
+      const runtimeKind: "opencode" | "claude" | "codex" =
+        rawRuntime === "claude" || rawRuntime === "codex" ? rawRuntime : "opencode"
       let ocPassword = process.env.OPENCODE_SERVER_PASSWORD
       if (!ocPassword) {
         try {
@@ -1483,7 +1499,8 @@ async function createRealDeps(): Promise<CliDeps> {
       const paths = resolveProfilePaths(profile)
       const config = (await readConfig(`${paths.configDir}/config.json`).catch(() => null)) as Record<string, unknown> | null
       const bridge = (config?.bridge ?? {}) as Record<string, unknown>
-      const runtimeKind = (config?.runtime as { kind?: unknown } | undefined)?.kind === "claude" ? "Claude Code" : "OpenCode"
+      const rawRuntime = (config?.runtime as { kind?: unknown } | undefined)?.kind
+      const runtimeKind = rawRuntime === "claude" ? "Claude Code" : rawRuntime === "codex" ? "Codex" : "OpenCode"
       const summary = [
         "Configuration summary:",
         `  Agent ID: ${String(config?.agent_id ?? profile)}`,

@@ -15,6 +15,8 @@ export {
   OUTBOX_LEASE_COLUMNS_SQL,
   RECEIPT_FINGERPRINT_VERSION_COLUMN_SQL,
   REQUIRED_V2_OBJECTS,
+  JOB_EVENTS_SCHEMA_SQL,
+  REQUIRED_V3_OBJECTS,
   type SchemaMigrationRow,
   type RunStreamRow,
   type RunEventRow,
@@ -22,6 +24,8 @@ export {
   type OutboxRecordRow,
   type DispatchAttemptTombstoneRow,
   type SnapshotRow,
+  type JobEventStreamRow,
+  type JobEventRow,
 } from "./schema.js"
 
 export {

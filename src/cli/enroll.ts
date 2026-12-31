@@ -181,13 +181,12 @@ export async function joinProfileWithCode(
   options: { readonly adoptBearerToken?: boolean } = {},
 ): Promise<{ readonly config: BridgeConfig; readonly joined: Awaited<ReturnType<typeof joinWithPairingCode>>; readonly notes: readonly string[] }> {
   const config = await loadProfileConfig(configPath, profileOf(paths))
-  const runsBridge = config.role !== "orchestrator"
   const joined = await joinWithPairingCode({
     code,
     agentId: config.agent_id,
     stateDir: paths.stateDir,
     displayName: config.agent_id,
-    ...(runsBridge ? { callbackUrl: config.bridge.public_url } : {}),
+    callbackUrl: config.bridge.public_url,
     fetch: deps.fetch,
     now: deps.now,
   })

@@ -28,6 +28,7 @@ function facts(overrides: { role?: "worker" | "orchestrator" | "both"; running?:
     info: {
       profile: "dev",
       role: overrides.role ?? "worker",
+      acceptJobs: (overrides.role ?? "worker") !== "orchestrator",
       runtimeKind: "claude",
       ingressMode: "engine",
       bridgeHost: "100.64.0.1",
@@ -101,6 +102,7 @@ describe("fixForVerifyCheck", () => {
     expect(fixForVerifyCheck(fail("prereq-tmux"), "dev", "darwin", ENV)).toBe("brew install tmux")
     expect(fixForVerifyCheck(fail("prereq-tmux"), "dev", "linux", ENV)).toBe("sudo apt-get install -y tmux")
     expect(fixForVerifyCheck(fail("prereq-claude"), "dev", "linux", ENV)).toBe("npm install -g @anthropic-ai/claude-code")
+    expect(fixForVerifyCheck(fail("prereq-codex"), "dev", "linux", ENV)).toBe("Install Codex CLI: npm install -g @openai/codex")
     expect(fixForVerifyCheck(fail("prereq-claude|agy"), "dev", "linux", ENV)).toContain("Antigravity")
     expect(fixForVerifyCheck(fail("prereq-weird", "Install with: foo bar"), "dev", "linux", ENV)).toBe("foo bar")
     expect(fixForVerifyCheck(fail("runtime-bun"), "dev", "linux", ENV)).toContain("bun.sh/install")
@@ -187,8 +189,17 @@ describe("buildDoctorReport", () => {
     expect(report.lines.filter((l) => l.status === "skip").map((l) => l.section)).toEqual(["bridge", "peers"])
   })
 
-  it("fails an orchestrator with no peers, with the join command", async () => {
-    const d = deps({ cfg: config({ role: "orchestrator", runtime: null }) })
+  it("checks bridge status and fails an orchestrator with no peers, with the join command", async () => {
+    const d = deps({
+      cfg: config({
+        role: "orchestrator",
+        acceptJobs: false,
+        hasLegacyRole: true,
+        bridgeHost: "0.0.0.0",
+        requestSigning: "off",
+        runtime: null,
+      }),
+    })
     let statusAsked = false
     const report = await buildDoctorReport("dev", {
       ...d,
@@ -197,8 +208,14 @@ describe("buildDoctorReport", () => {
         return facts()
       },
     })
-    expect(statusAsked).toBe(false)
+    expect(statusAsked).toBe(true)
     assertEveryFailHasFix(report)
+    const deprecated = report.lines.find((l) => l.section === "node" && l.message.includes('deprecated "role"'))
+    expect(deprecated).toMatchObject({ status: "warn" })
+    const unsafeBind = report.lines.find((l) => l.section === "node" && l.message.includes("outside Tailscale/loopback"))
+    expect(unsafeBind).toMatchObject({ status: "fail" })
+    const signingWarn = report.lines.find((l) => l.section === "node" && l.message.includes('request_signing="off"'))
+    expect(signingWarn).toMatchObject({ status: "warn" })
     const peers = report.lines.find((l) => l.section === "peers")
     expect(peers).toMatchObject({ status: "fail", fix: expect.stringContaining("aibr enroll join <code> --profile dev") })
   })
@@ -297,6 +314,112 @@ describe("buildDoctorReport", () => {
     })
     assertEveryFailHasFix(report)
     expect(report.lines.find((l) => l.section === "bridge")).toMatchObject({ status: "fail", fix: "aibr status --profile dev" })
+  })
+
+  it("passes runtime discovery when the configured runtime is available", async () => {
+    const report = await buildDoctorReport(
+      "dev",
+      deps({
+        cfg: config({ runtime: "claude" }),
+        discoverRuntimes: async () => [
+          { kind: "opencode", available: false, reason: "not found" },
+          { kind: "claude", available: true, version: "1.2.3", binary_path: "/usr/local/bin/claude" },
+          { kind: "codex", available: true, version: "0.4.0", binary_path: "/usr/local/bin/codex" },
+        ],
+      }),
+    )
+    const line = report.lines.find((l) => l.section === "node" && l.message.startsWith("Installed runtimes:"))
+    expect(line).toMatchObject({
+      status: "pass",
+      message: "Installed runtimes: opencode (missing), claude (1.2.3), codex (0.4.0)",
+    })
+  })
+
+  it("clarifies opencode CLI vs opencode serve when opencode is the configured runtime", async () => {
+    const report = await buildDoctorReport(
+      "dev",
+      deps({
+        cfg: config({ runtime: "opencode" }),
+        discoverRuntimes: async () => [
+          { kind: "opencode", available: true, version: "0.9.1", binary_path: "/usr/local/bin/opencode" },
+          { kind: "claude", available: false },
+          { kind: "codex", available: false },
+        ],
+      }),
+    )
+    const line = report.lines.find((l) => l.section === "node" && l.message.startsWith("Installed runtimes:"))
+    expect(line).toMatchObject({ status: "pass" })
+    expect(line?.message).toContain("opencode (0.9.1)")
+    expect(line?.message).toContain("opencode serve")
+  })
+
+  it("warns with install fix when the configured runtime is missing", async () => {
+    const report = await buildDoctorReport(
+      "dev",
+      deps({
+        cfg: config({ runtime: "codex" }),
+        discoverRuntimes: async () => [
+          { kind: "opencode", available: false },
+          { kind: "claude", available: true, version: "1.0.0" },
+          { kind: "codex", available: false, reason: 'Executable "codex" was not found on PATH.' },
+        ],
+      }),
+    )
+    const line = report.lines.find((l) => l.section === "node" && l.message.startsWith("Installed runtimes:"))
+    expect(line).toMatchObject({
+      status: "warn",
+      fix: "Install Codex CLI: npm install -g @openai/codex",
+      detail: 'Executable "codex" was not found on PATH.',
+    })
+    expect(line?.message).toContain('configured runtime "codex" not detected')
+  })
+
+  it("accepts any available runtime on accept_jobs: false nodes and warns when none are found", async () => {
+    const withOne = await buildDoctorReport(
+      "dev",
+      deps({
+        cfg: config({ acceptJobs: false, role: "orchestrator", runtime: null, agents: [{ id: "w", url: "http://w:8787" }] }),
+        discoverRuntimes: async () => [
+          { kind: "opencode", available: false },
+          { kind: "claude", available: true, version: "2.0.0" },
+          { kind: "codex", available: false },
+        ],
+      }),
+    )
+    expect(withOne.lines.find((l) => l.section === "node" && l.message.startsWith("Installed runtimes:"))).toMatchObject({
+      status: "pass",
+    })
+
+    const withNone = await buildDoctorReport(
+      "dev",
+      deps({
+        cfg: config({ acceptJobs: false, role: "orchestrator", runtime: null, agents: [{ id: "w", url: "http://w:8787" }] }),
+        discoverRuntimes: async () => [
+          { kind: "opencode", available: false },
+          { kind: "claude", available: false },
+          { kind: "codex", available: false },
+        ],
+      }),
+    )
+    expect(withNone.lines.find((l) => l.section === "node" && l.message.startsWith("Installed runtimes:"))).toMatchObject({
+      status: "warn",
+      fix: expect.stringContaining("@anthropic-ai/claude-code"),
+    })
+  })
+
+  it("warns gracefully when runtime discovery throws", async () => {
+    const report = await buildDoctorReport(
+      "dev",
+      deps({
+        discoverRuntimes: async () => {
+          throw new Error("probe crashed")
+        },
+      }),
+    )
+    expect(report.lines.find((l) => l.section === "node" && l.message.includes("Installed runtimes check failed"))).toMatchObject({
+      status: "warn",
+      message: "Installed runtimes check failed: probe crashed",
+    })
   })
 })
 

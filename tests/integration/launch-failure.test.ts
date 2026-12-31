@@ -27,8 +27,7 @@ import { createSqliteDriver } from "../../src/orchestration/event-store/sqlite-d
 import type { ProcessHandle } from "../../src/runtime/claude-adapter.js"
 import { ClaudeJobRunner } from "../../src/runtime/claude-job-runner.js"
 import type { AppDependencies } from "../../src/server/app.js"
-import { launchClaudeJob } from "../../src/server/routes/claude-dispatch.js"
-import { relaunchOpencodeJob, relaunchOpencodeJobs } from "../../src/server/routes/opencode-dispatch.js"
+import { launchClaudeJob, relaunchRunnerJob, relaunchRunnerJobs } from "../../src/server/routes/claude-dispatch.js"
 import { notRelaunchedError } from "../../src/jobs/reconcile.js"
 import { buildTestApp, FakeOpencodeClient, FakeTaskGraphSyncer, InMemoryJobStore, testConfig, validTrigger } from "./fixtures.js"
 
@@ -106,7 +105,7 @@ describe("OpenCode launch paths fail and report a refused launch once", () => {
     const h = await harness()
     const response = await h.trigger({ capability: "testing" })
     expect(response.statusCode).toBe(500)
-    expect(response.json()).toMatchObject({ error: "OpenCode refused the prompt", code: "opencode_launch_failed" })
+    expect(response.json()).toMatchObject({ error: "OpenCode refused the prompt", code: "job_launch_failed" })
     expect((await h.jobManager.getJob("job_1")).status).toBe("failed")
     expect(h.reported).toEqual(["job_1:failed"])
   })
@@ -148,6 +147,11 @@ describe("OpenCode launch paths fail and report a refused launch once", () => {
       },
     })
     expect(response.statusCode).toBe(202)
+    // `POST /report` launches unblocked dependents asynchronously via `launchUnblockedJob`.
+    const deadline = Date.now() + 2_000
+    while ((await h.jobManager.getJob("job_waiting")).status !== "failed" && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
     expect((await h.jobManager.getJob("job_waiting")).status).toBe("failed")
     expect(h.reported).toEqual(["job_waiting:failed"])
   })
@@ -321,7 +325,7 @@ describe("Claude runner launch failure after the marker", () => {
   })
 })
 
-describe("relaunchOpencodeJob never reports a job twice", () => {
+describe("relaunchRunnerJob never reports a job twice", () => {
   it("leaves alone a job another path already ended (and reported)", async () => {
     const reported: string[] = []
     const jobManager = new JobManager(new InMemoryJobStore())
@@ -334,11 +338,10 @@ describe("relaunchOpencodeJob never reports a job twice", () => {
       jobManager,
       opencodeClient: opencode,
       callbackReporter: new CallbackReporter({ attempts: 1, baseDelayMs: 1, fetcher: async () => new Response(null, { status: 200 }) }),
-      monitorSession: async () => undefined,
       taskGraphSyncer: new FakeTaskGraphSyncer(),
       reportTerminalJob: async (failed: JobRecord) => void reported.push(failed.id),
     }
-    await relaunchOpencodeJob(job, deps)
+    await relaunchRunnerJob(job, deps)
     expect(reported).toEqual([])
     expect(opencode.createdSessions).toBe(0)
     expect((await jobManager.getJob(job.id)).error).toBe("ended elsewhere")
@@ -349,7 +352,7 @@ describe("relaunchOpencodeJob never reports a job twice", () => {
         return false
       }
     })()
-    await relaunchOpencodeJobs([job], { ...deps, opencodeClient: unhealthy }, { healthWaitMs: 0, healthPollMs: 1 })
+    await relaunchRunnerJobs([job], { ...deps, opencodeClient: unhealthy }, { opencodeReadyTimeoutMs: 0, healthPollMs: 1 })
     expect(reported).toEqual([])
   })
 
@@ -366,7 +369,7 @@ describe("relaunchOpencodeJob never reports a job twice", () => {
       }
     })()
     const started = Date.now()
-    await relaunchOpencodeJobs(
+    await relaunchRunnerJobs(
       [first, second],
       {
         config: testConfig(),
@@ -374,11 +377,10 @@ describe("relaunchOpencodeJob never reports a job twice", () => {
         jobManager,
         opencodeClient: down,
         callbackReporter: new CallbackReporter({ attempts: 1, baseDelayMs: 1, fetcher: async () => new Response(null, { status: 200 }) }),
-        monitorSession: async () => undefined,
         taskGraphSyncer: new FakeTaskGraphSyncer(),
         reportTerminalJob: async (failed: JobRecord) => void reported.push(`${failed.id}:${failed.error}`),
       },
-      { healthWaitMs: 50, healthPollMs: 10 },
+      { opencodeReadyTimeoutMs: 50, healthPollMs: 10 },
     )
     expect(Date.now() - started).toBeLessThan(1_000)
     expect(healthChecks).toBeLessThanOrEqual(7)
@@ -404,13 +406,15 @@ describe("canary: secrets in OpenCode error text", () => {
     for (const server of servers.splice(0)) await new Promise((resolve) => server.close(resolve))
   })
 
-  it("never reach /trigger's answer, GET /jobs/:id or the /report callback", async () => {
+  it("never reach /trigger's answer, GET /jobs/:id, /jobs/events push or the /report callback", async () => {
     const reports: string[] = []
+    const allBodies: string[] = []
     const server = createServer((request, response) => {
       let body = ""
       request.on("data", (chunk: Buffer) => (body += chunk.toString("utf8")))
       request.on("end", () => {
-        reports.push(body)
+        allBodies.push(body)
+        if (request.url === "/report") reports.push(body)
         response.writeHead(202, { "content-type": "application/json" }).end("{}")
       })
     })
@@ -452,7 +456,7 @@ describe("canary: secrets in OpenCode error text", () => {
     expect(reports).toHaveLength(1)
     expect(JSON.parse(reports[0]!)).toMatchObject({ job_id: "job_1", status: "failed" })
 
-    for (const text of [triggered.body, status.body, reports[0]!]) {
+    for (const text of [triggered.body, status.body, reports[0]!, ...allBodies]) {
       for (const canary of CANARIES) expect(text).not.toContain(canary)
     }
   })

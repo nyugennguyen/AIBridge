@@ -30,6 +30,7 @@ import { basename, dirname, join, resolve as resolvePath } from "node:path"
 import { GIT_REF_PATTERN } from "../config/schemas.js"
 import type { BridgeConfig } from "../config/types.js"
 import type { ProcessOptions, ProcessResult, ProcessRunner } from "../host/types.js"
+import { redactSecretsFromText } from "./sanitizer.js"
 
 const DEFAULT_GIT_TIMEOUT_MS = 120_000
 const MAX_GIT_OUTPUT_BYTES = 16 * 1024 * 1024
@@ -135,6 +136,7 @@ export interface RepoWorkspaceManagerOptions {
   readonly runner?: ProcessRunner
   readonly gitExecutable?: string
   readonly timeoutMs?: number
+  readonly knownSecrets?: readonly string[]
 }
 
 export class RepoWorkspaceManager {
@@ -143,6 +145,7 @@ export class RepoWorkspaceManager {
   readonly #runner: ProcessRunner
   readonly #git: string
   readonly #timeoutMs: number
+  readonly #knownSecrets: readonly string[]
   /** Per-mirror serialization: fetches and worktree add/remove on one mirror never interleave. */
   readonly #locks = new Map<string, Promise<unknown>>()
 
@@ -152,6 +155,7 @@ export class RepoWorkspaceManager {
     this.#runner = options.runner ?? new NodeProcessRunner(gitEnvironment(process.env))
     this.#git = options.gitExecutable ?? "git"
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
+    this.#knownSecrets = options.knownSecrets ?? []
   }
 
   mirrorPath(name: string): string {
@@ -198,10 +202,15 @@ export class RepoWorkspaceManager {
       await mkdir(this.worktreesDir, { recursive: true, mode: 0o700 })
       if (await exists(path)) await this.#removeUnlocked(mirror, path)
       // `core.hooksPath=/dev/null`: no hook in the mirror runs on checkout.
-      await this.#git_(
-        ["--git-dir", mirror, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", "--quiet", "--", path, sha],
-        "worktree add",
-      )
+      try {
+        await this.#git_(
+          ["--git-dir", mirror, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", "--quiet", "--", path, sha],
+          "worktree add",
+        )
+      } catch (error) {
+        await this.#removeUnlocked(mirror, path).catch(() => undefined)
+        throw error
+      }
       return path
     })
   }
@@ -248,8 +257,12 @@ export class RepoWorkspaceManager {
   async #git_(args: readonly string[], what: string): Promise<ProcessResult> {
     const result = await this.#runner.exec([this.#git, ...args], { timeoutMs: this.#timeoutMs })
     if (result.exitCode !== 0) {
-      // stderr can echo the remote URL; credentials belong in a helper, not the URL.
-      throw new GitOperationError(`git ${what} failed (exit ${result.exitCode ?? "signal"}): ${result.stderr.slice(0, 500)}`)
+      // stderr can echo the remote URL with embedded credentials or known secrets.
+      const scrubbed = redactSecretsFromText(
+        result.stderr.replace(/:\/\/[^/@\s]+@/g, "://[REDACTED]@"),
+        [...this.#knownSecrets],
+      )
+      throw new GitOperationError(`git ${what} failed (exit ${result.exitCode ?? "signal"}): ${scrubbed.slice(0, 500)}`)
     }
     return result
   }

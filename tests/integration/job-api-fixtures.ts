@@ -8,9 +8,11 @@ import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { expect } from "vitest"
+import { effectiveRuntimeKind } from "../../src/config/schemas.js"
 import type { BridgeConfig, RequestSigningMode, TriggerRequest } from "../../src/config/types.js"
 import { CallbackReporter } from "../../src/callback/reporter.js"
 import { InMemoryApprovalLedger } from "../../src/jobs/approval-ledger.js"
+import { finishEndedJob } from "../../src/jobs/dependents.js"
 import { InMemoryJobEventLog, type JobEventLog } from "../../src/jobs/events.js"
 import { JobManager } from "../../src/jobs/manager.js"
 import { JsonFileJobStore } from "../../src/jobs/store.js"
@@ -19,7 +21,10 @@ import { NodeKeyPair, publicNodeKeyOf } from "../../src/mesh/identity/node-key.j
 import { FilePeerStore } from "../../src/pairing/peer-store.js"
 import { signedRequestHeaders } from "../../src/pairing/signer.js"
 import { createRequestIdentityGuard } from "../../src/pairing/verifier.js"
+import { JobRunner } from "../../src/runtime/job-runner.js"
+import { createOpencodeDriver } from "../../src/runtime/opencode-driver.js"
 import { createApp, type AppDependencies } from "../../src/server/app.js"
+import { launchRunnerJob } from "../../src/server/routes/claude-dispatch.js"
 import { FakeOpencodeClient, FakeTaskGraphSyncer, testConfig, validTrigger } from "./fixtures.js"
 
 export const WORKER_URL = "http://test-vps.tailnet:8787"
@@ -33,6 +38,7 @@ export interface JobApiAppOptions {
   readonly jobManager?: JobManager
   readonly events?: JobEventLog
   readonly claudeJobRunner?: AppDependencies["claudeJobRunner"]
+  readonly jobRunner?: AppDependencies["jobRunner"]
   readonly opencodeClient?: FakeOpencodeClient
   readonly reportTerminalJob?: (job: JobRecord) => Promise<void>
   readonly cancelStopWaitMs?: number
@@ -66,11 +72,50 @@ export async function jobApiApp(options: JobApiAppOptions = {}) {
   const ledger = new InMemoryApprovalLedger()
   const opencode = options.opencodeClient ?? new FakeOpencodeClient()
   const taskGraphSyncer = new FakeTaskGraphSyncer()
+  const callbackReporter = new CallbackReporter({ attempts: 1, baseDelayMs: 1, fetcher: async () => new Response(null, { status: 200 }) })
   const reportTerminalJob =
     options.reportTerminalJob ??
     (async (job: JobRecord) => {
       reports.push(job)
     })
+  let jobRunner = options.jobRunner
+  if (jobRunner === undefined && options.claudeJobRunner === undefined && config.runtime.kind === "opencode") {
+    let runnerRef: JobRunner | undefined
+    const depsBase = {
+      config,
+      bearerToken: "secret",
+      jobManager,
+      opencodeClient: opencode,
+      taskGraphSyncer,
+      callbackReporter,
+      reportTerminalJob,
+    }
+    const runner = new JobRunner({
+      config,
+      jobManager,
+      taskGraphSyncer,
+      reportTerminalJob,
+      events,
+      drivers: { opencode: createOpencodeDriver({ client: opencode, pollIntervalMs: 10 }) },
+      resolveRuntime: (job) => effectiveRuntimeKind(config, job.trigger.project_dir),
+      onJobEnded: async (terminal) => {
+        await finishEndedJob(terminal, {
+          jobManager,
+          reportTerminalJob,
+          syncFailedTask: (failed) => taskGraphSyncer.syncJobToTask(failed.trigger.task_id ?? `#${failed.id}`, "failed"),
+          launch: async (unblocked) => {
+            await launchRunnerJob(
+              unblocked,
+              { ...depsBase, ...(runnerRef !== undefined ? { jobRunner: runnerRef } : {}) },
+              { reportFailure: true },
+            )
+          },
+        })
+      },
+    })
+    runnerRef = runner
+    jobRunner = runner
+  }
   const app = createApp({
     config,
     bearerToken: "secret",
@@ -79,7 +124,7 @@ export async function jobApiApp(options: JobApiAppOptions = {}) {
     jobEvents: events,
     jobEventPollMs: 20,
     opencodeClient: opencode,
-    callbackReporter: new CallbackReporter({ attempts: 1, baseDelayMs: 1, fetcher: async () => new Response(null, { status: 200 }) }),
+    callbackReporter,
     monitorSession: async () => undefined,
     taskGraphSyncer,
     reportTerminalJob,
@@ -88,6 +133,7 @@ export async function jobApiApp(options: JobApiAppOptions = {}) {
     localAddresses: () => new Set(["100.64.0.9"]),
     log: (level, message) => logLines.push(`${level} ${message}`),
     ...(options.claudeJobRunner !== undefined ? { claudeJobRunner: options.claudeJobRunner } : {}),
+    ...(jobRunner !== undefined ? { jobRunner } : {}),
     ...(options.cancelStopWaitMs !== undefined ? { cancelStopWaitMs: options.cancelStopWaitMs } : {}),
     ...(options.jobEventStreamLimits !== undefined ? { jobEventStreamLimits: options.jobEventStreamLimits } : {}),
   })

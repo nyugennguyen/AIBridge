@@ -73,12 +73,16 @@ describe("Claude runtime wiring", () => {
     const { configPath, stateDir } = await writeClaudeConfig()
     const bridge = await startBridge({ configPath, stateDir, bearerToken: "secret", environment: {} })
     const response = await bridge.app.inject({ method: "GET", url: "/health" })
-    expect(response.json()).toEqual({
+    const body = response.json() as Record<string, unknown>
+    expect(body).toMatchObject({
       ok: true,
+      accept_jobs: true,
       runtime: "claude",
       agent_id: "staging",
       capabilities: ["deploy", "fix-on-branch", "investigate", "run-tests"],
     })
+    expect(Array.isArray(body.installed_runtimes)).toBe(true)
+    expect(body.installed_runtimes).toHaveLength(3)
   })
 
   it("an OpenCode profile gets no Claude runner", async () => {

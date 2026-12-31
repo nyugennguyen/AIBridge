@@ -27,6 +27,13 @@ const SENSITIVE_KEY_PATTERN = /(?:AIBRIDGE_|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUT
  */
 export const CLAUDE_PROVIDER_ENV_KEYS: readonly string[] = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]
 
+/**
+ * Provider credentials and config home the Codex CLI needs to authenticate in
+ * headless `codex exec` mode. All match SENSITIVE_KEY_PATTERN or carry auth
+ * state, so they must be allowlisted explicitly when configured.
+ */
+export const CODEX_PROVIDER_ENV_KEYS: readonly string[] = ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME"]
+
 export function sanitizeChildProcessEnv(
   sourceEnv: Record<string, string | undefined>,
   allowedProviderKeys: readonly string[] = [],

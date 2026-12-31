@@ -100,8 +100,97 @@ describe("aibr jobs", () => {
 
     const limited = cli(h)
     expect(await runJobCommand("jobs", ["--limit=1", "--json"], limited.deps)).toBe(0)
-    const parsed = JSON.parse(limited.text()) as { jobs: Array<{ job_id: string; node: string }> }
-    expect(parsed.jobs).toEqual([expect.objectContaining({ job_id: "job_new", node: "local" })])
+    const parsed = JSON.parse(limited.text()) as { jobs: Array<{ job_id: string; node: string; display_state?: string }> }
+    expect(parsed.jobs).toEqual([expect.objectContaining({ job_id: "job_new", node: "local", display_state: "working" })])
+  })
+
+  it("includes display_state in --json: preserves 3.3.0 peer values and computes fallback for 3.2.x peers", async () => {
+    const h = await jobApiApp()
+    const peer330: JobTarget = {
+      label: "peer-330",
+      kind: "peer",
+      request: async () => ({
+        status: 200,
+        body: {
+          jobs: [
+            {
+              job_id: "job_330",
+              status: "running",
+              display_state: "needs_input",
+              capability: "testing",
+              source_agent_id: "dev-main",
+              created_at: "2026-01-01T12:00:00.000Z",
+              updated_at: "2026-01-01T12:00:00.000Z",
+              final: false,
+            },
+          ],
+        },
+      }),
+    }
+    const peer32x: JobTarget = {
+      label: "peer-32x",
+      kind: "peer",
+      request: async () => ({
+        status: 200,
+        body: {
+          jobs: [
+            {
+              job_id: "job_32x_stopped",
+              status: "failed",
+              error: "cancelled by operator",
+              capability: "testing",
+              source_agent_id: "dev-main",
+              created_at: "2026-01-01T11:00:00.000Z",
+              updated_at: "2026-01-01T11:00:00.000Z",
+              final: true,
+            },
+            {
+              job_id: "job_32x_held",
+              status: "awaiting_approval",
+              capability: "testing",
+              source_agent_id: "dev-main",
+              created_at: "2026-01-01T10:00:00.000Z",
+              updated_at: "2026-01-01T10:00:00.000Z",
+              final: false,
+            },
+            {
+              job_id: "job_32x_invalid_ds",
+              status: "completed",
+              display_state: "bogus",
+              capability: "testing",
+              source_agent_id: "dev-main",
+              created_at: "2026-01-01T09:00:00.000Z",
+              updated_at: "2026-01-01T09:00:00.000Z",
+              final: true,
+            },
+            {
+              job_id: "job_unknown_status",
+              status: "future_status",
+              capability: "testing",
+              source_agent_id: "dev-main",
+              created_at: "2026-01-01T08:00:00.000Z",
+              updated_at: "2026-01-01T08:00:00.000Z",
+              final: false,
+            },
+          ],
+        },
+      }),
+    }
+
+    const from330 = cli(h, { peers: [peer330] })
+    expect(await runJobCommand("jobs", ["--node", "peer-330", "--json"], from330.deps)).toBe(0)
+    expect(JSON.parse(from330.text())).toEqual({
+      jobs: [expect.objectContaining({ job_id: "job_330", status: "running", display_state: "needs_input" })],
+    })
+
+    const from32x = cli(h, { peers: [peer32x] })
+    expect(await runJobCommand("jobs", ["--node", "peer-32x", "--json"], from32x.deps)).toBe(0)
+    const jobs32x = (JSON.parse(from32x.text()) as { jobs: Array<Record<string, unknown>> }).jobs
+    expect(jobs32x[0]).toMatchObject({ job_id: "job_32x_stopped", status: "failed", display_state: "stopped" })
+    expect(jobs32x[1]).toMatchObject({ job_id: "job_32x_held", status: "awaiting_approval", display_state: "needs_input" })
+    expect(jobs32x[2]).toMatchObject({ job_id: "job_32x_invalid_ds", status: "completed", display_state: "done" })
+    expect(jobs32x[3]).toMatchObject({ job_id: "job_unknown_status", status: "future_status" })
+    expect(jobs32x[3]).not.toHaveProperty("display_state")
   })
 
   it("says so when there is nothing, and rejects bad flags with 64", async () => {

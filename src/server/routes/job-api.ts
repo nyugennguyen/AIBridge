@@ -27,9 +27,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import { z } from "zod"
 import { CANCELLED_BY_OPERATOR, CANCELLED_BY_REQUESTER, cancelJob, isTerminalStatus, type CancelOutcome } from "../../jobs/cancel.js"
+import { displayState } from "../../jobs/display-state.js"
 import { InMemoryJobEventLog, type JobEvent, type JobEventLog, type JobEventPage } from "../../jobs/events.js"
 import type { JobRecord, JobStatus } from "../../jobs/types.js"
-import type { AppDependencies } from "../app.js"
+import { activeJobRunner, type AppDependencies } from "../app.js"
 import { callerMaySeeJob, createJobCallerIdentifier, NOT_JOB_REQUESTER, type JobCaller, type JobCallerRefusal } from "../job-caller.js"
 import { terminalReporter } from "./claude-dispatch.js"
 
@@ -74,6 +75,7 @@ export function jobListView(job: JobRecord): Record<string, unknown> {
   return {
     job_id: job.id,
     status: job.status,
+    display_state: displayState({ status: job.status, error: job.error }).state,
     capability: job.trigger.capability,
     source_agent_id: job.trigger.source_agent_id,
     created_at: job.createdAt,
@@ -263,9 +265,10 @@ export function registerJobApiRoutes(app: FastifyInstance, dependencies: AppDepe
     cancelling.add(jobId)
     let outcome: CancelOutcome
     try {
+      const runner = activeJobRunner(dependencies)
       outcome = await cancelJob(jobId, {
         jobManager: dependencies.jobManager,
-        ...(dependencies.claudeJobRunner !== undefined ? { runner: dependencies.claudeJobRunner } : {}),
+        ...(runner !== undefined ? { runner } : {}),
         abortOpencodeSession: (sessionId) => dependencies.opencodeClient.abortSession(sessionId),
         reportTerminalJob: report,
         reason: caller.kind === "operator" ? CANCELLED_BY_OPERATOR : CANCELLED_BY_REQUESTER,

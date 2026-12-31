@@ -8,6 +8,7 @@
  * for development. `aibr status` reports whichever of the two is running, then
  * probes `/health` on the address the bridge binds.
  */
+import { resolveAcceptJobs } from "../config/schemas.js"
 import { resolveProfilePaths } from "../host/paths.js"
 import { readConfig } from "../host/profile-store.js"
 import { bridgeLogPath, fsLogFileReader, tailLines, type LogFileReader } from "../host/logs.js"
@@ -24,7 +25,8 @@ import type { HttpProbe, ProcessRunner } from "../host/types.js"
 export interface ProfileRunInfo {
   readonly profile: string
   readonly role: "worker" | "orchestrator" | "both"
-  readonly runtimeKind: "opencode" | "claude"
+  readonly acceptJobs: boolean
+  readonly runtimeKind: "opencode" | "claude" | "codex"
   readonly ingressMode: DaemonIngressMode
   readonly bridgeHost: string
   readonly bridgePort: number
@@ -56,12 +58,19 @@ export async function loadProfileRunInfo(
   const bridge = (config.bridge ?? {}) as Record<string, unknown>
   const opencode = config.opencode as Record<string, unknown> | undefined
   const role = config.role === "orchestrator" || config.role === "both" ? config.role : "worker"
-  const runtimeKind = (config.runtime as { kind?: unknown } | undefined)?.kind === "claude" ? "claude" : "opencode"
+  const acceptJobs = resolveAcceptJobs({
+    accept_jobs: typeof config.accept_jobs === "boolean" ? config.accept_jobs : undefined,
+    role,
+  })
+  const rawRuntime = (config.runtime as { kind?: unknown } | undefined)?.kind
+  const runtimeKind: "opencode" | "claude" | "codex" =
+    rawRuntime === "claude" || rawRuntime === "codex" ? rawRuntime : "opencode"
   const host = typeof bridge.host === "string" && bridge.host !== "" ? bridge.host : "127.0.0.1"
   const port = typeof bridge.port === "number" ? bridge.port : 8787
   return {
     profile,
     role,
+    acceptJobs,
     runtimeKind,
     ingressMode: bridge.ingress_mode === "router" ? "router" : "engine",
     bridgeHost: host,
@@ -168,13 +177,6 @@ export async function runStartService(profile: string, deps: ServiceCommandDeps,
     write(`Error: ${error instanceof Error ? error.message : "cannot read the profile"}\n`)
     return 1
   }
-  if (info.role === "orchestrator") {
-    write(
-      `Nothing to start: profile "${profile}" is an orchestrator. It runs no bridge; Claude Code or Antigravity dispatches ` +
-        `from here through the AIBridge plugin (aibr plugin install claude | aibr plugin install antigravity).\n`,
-    )
-    return 0
-  }
   const session = tmuxSessionName(profile)
   if (await tmuxSessionExists(deps.runner, session)) {
     write(
@@ -187,7 +189,7 @@ export async function runStartService(profile: string, deps: ServiceCommandDeps,
   const result = await startUserService(deps.service, {
     profile,
     ingressMode: info.ingressMode,
-    withOpencode: info.runtimeKind === "opencode" && info.ingressMode === "engine",
+    withOpencode: info.acceptJobs && info.runtimeKind === "opencode" && info.ingressMode === "engine",
     logPath: info.logPath,
   })
   if (result.kind === "unsupported") {
@@ -246,7 +248,7 @@ export async function gatherStatusFacts(profile: string, deps: ServiceCommandDep
   const [service, tmux, health] = await Promise.all([
     userServiceState(deps.service, profile),
     tmuxSessionExists(deps.runner, tmuxSessionName(profile)),
-    info.role === "orchestrator" ? Promise.resolve({ ok: false, status: 0, body: "" }) : deps.probe.probe(healthUrl(info), { timeoutMs: 3000 }),
+    deps.probe.probe(healthUrl(info), { timeoutMs: 3000 }),
   ])
   return { info, service, tmux, health }
 }
@@ -256,13 +258,6 @@ export function decideStatus(facts: StatusFacts): ProfileStatus {
   const { info, service, tmux, health } = facts
   const profile = info.profile
   const sessionName = service.running && service.manager !== null ? `${service.manager}:${profile}` : tmuxSessionName(profile)
-  if (info.role === "orchestrator") {
-    return {
-      kind: "no_bridge",
-      sessionName,
-      hint: `profile "${profile}" is an orchestrator and runs no bridge; check its peers with: aibr doctor --profile ${profile}`,
-    }
-  }
   const runner: StatusRunner | null = service.running ? service.manager : tmux ? "tmux" : null
   const legacyHint =
     service.legacyUnitPath !== undefined

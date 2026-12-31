@@ -1,3 +1,4 @@
+import { resolve } from "node:path"
 import { z } from "zod"
 import { jobIdSchema } from "../jobs/job-id.js"
 
@@ -53,10 +54,27 @@ export const agentConfigSchema = z.object({
   capabilities: z.array(z.string().min(1)),
 })
 
+export const orchestratorKindSchema = z.enum(["claude", "antigravity", "codex", "opencode"])
+
+export const projectOrchestratorSchema = z.object({
+  kind: orchestratorKindSchema,
+})
+
+/** Which agent runtime executes `/trigger` jobs on this node. */
+export const bridgeRuntimeKindSchema = z.enum(["opencode", "claude", "codex"])
+
+export const projectRuntimeSchema = z.object({
+  kind: bridgeRuntimeKindSchema,
+  executable: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+})
+
 export const projectConfigSchema = z.object({
   id: z.string().min(1),
   path: z.string().min(1),
   capabilities: z.array(z.string().min(1)),
+  orchestrator: projectOrchestratorSchema.optional(),
+  runtime: projectRuntimeSchema.optional(),
 })
 
 /**
@@ -65,9 +83,6 @@ export const projectConfigSchema = z.object({
  * written before the field existed keeps its meaning (a worker).
  */
 export const nodeRoleSchema = z.enum(["worker", "orchestrator", "both"])
-
-/** Which agent runtime executes `/trigger` jobs on this node. */
-export const bridgeRuntimeKindSchema = z.enum(["opencode", "claude"])
 
 export const runtimeConfigSchema = z.object({
   kind: bridgeRuntimeKindSchema,
@@ -88,9 +103,35 @@ export const CAPABILITY_PROFILE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,12
  * What a Claude Code worker may do for one capability. Rules use Claude Code
  * permission-rule syntax (`Read`, `Bash(git log *)`). Deny always wins over
  * allow inside Claude Code, and the safety floor in
- * `src/runtime/claude-job-runner.ts` (`CLAUDE_SAFETY_FLOOR_DENY`) is unioned
+ * `src/runtime/claude-driver.ts` (`CLAUDE_SAFETY_FLOOR_DENY`) is unioned
  * into every profile's deny list in code, so no profile can remove it.
  */
+export const claudeCapabilitySectionSchema = z.object({
+  allow: z.array(z.string().min(1)).optional(),
+  deny: z.array(z.string().min(1)).optional(),
+  max_turns: z.number().int().positive().optional(),
+  permission_mode: z.enum(["dontAsk", "acceptEdits", "plan"]).optional(),
+})
+
+export const codexCapabilitySectionSchema = z.object({
+  sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]),
+  approvals_reviewer: z.enum(["user", "auto-review"]).optional(),
+  approve_for_me: z.boolean().optional(),
+})
+
+export const opencodePermissionRuleSchema = z.object({
+  permission: z.string().min(1),
+  pattern: z.string().min(1),
+  action: z.enum(["allow", "ask", "deny"]),
+})
+
+export const opencodeCapabilitySectionSchema = z.object({
+  agent: z.string().min(1).optional(),
+  allow_tools: z.array(z.string().min(1)).optional(),
+  deny_tools: z.array(z.string().min(1)).optional(),
+  permissions: z.array(opencodePermissionRuleSchema).optional(),
+})
+
 export const capabilityProfileSchema = z.object({
   allow: z.array(z.string().min(1)).optional(),
   deny: z.array(z.string().min(1)).optional(),
@@ -104,18 +145,92 @@ export const capabilityProfileSchema = z.object({
    */
   requires_approval: z.boolean().default(false),
   /**
-   * Deterministic script run INSTEAD of Claude Code (no LLM). A path relative
+   * Deterministic script run INSTEAD of the LLM runtime. A path relative
    * to the job's working directory that must resolve inside it; executed
    * directly (no shell), with a sanitized environment and the profile timeout.
    */
   script: z.string().min(1).optional(),
-  /** Scripts run before the main step (Claude or `script`); same rules as `script`. */
+  /** Scripts run before the main step (LLM or `script`); same rules as `script`. */
   pre: z.array(z.string().min(1)).optional(),
   /** Scripts run after a main step that completed; same rules as `script`. */
   post: z.array(z.string().min(1)).optional(),
   model: z.string().min(1).optional(),
   append_system_prompt: z.string().min(1).optional(),
+  /** Explicit per-runtime sections (ADR 0020). */
+  claude: claudeCapabilitySectionSchema.optional(),
+  codex: codexCapabilitySectionSchema.optional(),
+  opencode: opencodeCapabilitySectionSchema.optional(),
 })
+
+export type EffectiveRuntimeKind = "claude" | "codex" | "opencode"
+
+export type CapabilityRuntimeAuthResult =
+  | { readonly ok: true; readonly profile: z.infer<typeof capabilityProfileSchema> }
+  | {
+      readonly ok: false
+      readonly status: 403
+      readonly code: "capability_profile_missing" | "capability_runtime_unsupported"
+      readonly error: string
+    }
+
+/**
+ * Fail-closed capability authorization for an effective worker runtime (ADR 0020).
+ * Deterministic `script`-only capabilities run on any runtime; LLM capabilities
+ * require an explicit section for `runtimeKind` (legacy top-level `allow`/`deny`/
+ * `max_turns` count as `claude` ONLY, never `codex` or `opencode`).
+ */
+export function effectiveRuntimeKind(
+  config: {
+    readonly runtime?: { readonly kind?: EffectiveRuntimeKind }
+    readonly projects?: readonly { readonly path: string; readonly runtime?: { readonly kind?: EffectiveRuntimeKind } }[]
+  },
+  projectDir: string,
+): EffectiveRuntimeKind {
+  const requested = resolve(projectDir)
+  const project = config.projects?.find((candidate) => resolve(candidate.path) === requested)
+  return project?.runtime?.kind ?? config.runtime?.kind ?? "opencode"
+}
+
+export function authorizeCapabilityForRuntime(
+  profiles: Readonly<Record<string, z.infer<typeof capabilityProfileSchema>>> | undefined,
+  capability: string,
+  runtimeKind: EffectiveRuntimeKind,
+): CapabilityRuntimeAuthResult {
+  const profile = profiles !== undefined && Object.hasOwn(profiles, capability) ? profiles[capability] : undefined
+  if (profile === undefined) {
+    return {
+      ok: false,
+      status: 403,
+      code: "capability_profile_missing",
+      error: `Unknown capability profile "${capability}".`,
+    }
+  }
+  if (profile.script !== undefined) return { ok: true, profile }
+  if (runtimeKind === "claude") {
+    const hasClaude =
+      profile.claude !== undefined ||
+      profile.allow !== undefined ||
+      profile.deny !== undefined ||
+      profile.max_turns !== undefined
+    if (hasClaude) return { ok: true, profile }
+  } else if (runtimeKind === "codex" && profile.codex !== undefined) {
+    return { ok: true, profile }
+  } else if (runtimeKind === "opencode" && profile.opencode !== undefined) {
+    const oc = profile.opencode
+    const hasOpencodePolicy =
+      oc.agent !== undefined ||
+      oc.allow_tools !== undefined ||
+      oc.deny_tools !== undefined ||
+      oc.permissions !== undefined
+    if (hasOpencodePolicy) return { ok: true, profile }
+  }
+  return {
+    ok: false,
+    status: 403,
+    code: "capability_runtime_unsupported",
+    error: `Capability "${capability}" has no "${runtimeKind}" section; refusing to run unrestricted (ADR 0020).`,
+  }
+}
 
 export const claudeSettingSourceSchema = z.enum(["user", "project", "local"])
 
@@ -166,8 +281,22 @@ const opencodeConfigSchema = z.object({
   password_env: z.string().default("OPENCODE_SERVER_PASSWORD"),
 })
 
+/**
+ * Whether a node accepts `/trigger` jobs. Replaces `role` in 3.3.0:
+ * `orchestrator` maps to `false`; `worker`, `both`, or absent map to `true`.
+ */
+export function resolveAcceptJobs(config: {
+  readonly accept_jobs?: boolean
+  readonly role?: z.infer<typeof nodeRoleSchema>
+}): boolean {
+  if (config.accept_jobs !== undefined) return config.accept_jobs
+  if (config.role === "orchestrator") return false
+  return true
+}
+
 export const bridgeConfigSchema = z.object({
   agent_id: z.string().min(1),
+  accept_jobs: z.boolean().optional(),
   role: nodeRoleSchema.default("worker"),
   bridge: z.object({
     host: z.string().min(1),
@@ -205,26 +334,62 @@ export const bridgeConfigSchema = z.object({
   timeouts: z.object({
     default_job_seconds: z.number().int().positive(),
     callback_retry_attempts: z.number().int().nonnegative(),
+    worker_lost_seconds: z.number().int().positive().optional(),
   }),
   planning: z.object({
     plan_annotator_enabled: z.boolean(),
     require_approval_for: z.array(z.string().min(1)),
   }),
+  wake: z.object({
+    codex_resume_enabled: z.boolean().optional(),
+    opencode_base_url: z.string().url().optional(),
+    opencode_password_env: z.string().min(1).optional(),
+  }).optional(),
 }).superRefine((config, ctx) => {
-  if (config.runtime.kind === "opencode" && config.opencode === undefined) {
+  const acceptsJobs = resolveAcceptJobs(config)
+  const usesOpencode =
+    config.runtime.kind === "opencode" || config.projects.some((project) => project.runtime?.kind === "opencode")
+  if (acceptsJobs && usesOpencode && config.opencode === undefined) {
     ctx.addIssue({
       code: "custom",
       path: ["opencode"],
-      message: 'The "opencode" block is required when runtime.kind is "opencode" (the default). Add it, or set runtime.kind to "claude".',
+      message: 'The "opencode" block is required when runtime.kind is "opencode" (the default) or a project overrides runtime.kind to "opencode". Add it, or set runtime.kind to "claude" or "codex".',
     })
   }
-  if (config.runtime.kind === "claude" && config.bridge.ingress_mode === "router") {
+  if (!acceptsJobs && config.bridge.ingress_mode === "router") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["bridge", "ingress_mode"],
+      message: 'accept_jobs: false is only supported with bridge.ingress_mode "engine".',
+    })
+  }
+  if (config.runtime.kind !== "opencode" && config.bridge.ingress_mode === "router") {
     // The router's drain loop (src/ingress/drainer.ts) still launches OpenCode
     // only; accepting this combination would admit work that can never run.
     ctx.addIssue({
       code: "custom",
       path: ["bridge", "ingress_mode"],
-      message: 'runtime.kind "claude" is only supported with bridge.ingress_mode "engine".',
+      message: `runtime.kind "${config.runtime.kind}" is only supported with bridge.ingress_mode "engine".`,
+    })
+  }
+  if (config.bridge.ingress_mode === "router" && config.projects.some((project) => project.runtime !== undefined)) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["bridge", "ingress_mode"],
+      message: 'projects[].runtime overrides are only supported with bridge.ingress_mode "engine".',
+    })
+  }
+  if (
+    config.bridge.ingress_mode === "router" &&
+    config.capability_profiles !== undefined &&
+    Object.keys(config.capability_profiles).length > 0
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["bridge", "ingress_mode"],
+      message:
+        'capability_profiles are only supported with bridge.ingress_mode "engine": ' +
+        "the router drain loop does not enforce capability profiles.",
     })
   }
   const requestSigning = config.security.request_signing ?? "off"
@@ -293,8 +458,9 @@ export const triggerRequestSchema = z.object({
   /**
    * A key of the worker's `repositories` map (or that entry's exact `url`).
    * The worker runs the job in a fresh worktree of that repository, checked
-   * out at the resolved sha, instead of `project_dir`'s working tree. Claude
-   * runtime only; `project_dir` must still be allowlisted.
+   * out at the resolved sha, instead of `project_dir`'s working tree. Used by
+   * Claude, Codex, and OpenCode runtimes for worktree checkout; `project_dir`
+   * must still be allowlisted.
    */
   repo: z.string().min(1).max(512).optional(),
   /** Branch, tag or sha inside `repo`; resolved to a sha when the job is accepted. Requires `repo`. */
@@ -351,4 +517,42 @@ export const reportCallbackSchema = z.object({
   sha: z.string().optional(),
   /** Deterministic steps the job ran (`pre`, `script`, `post`), in order. */
   script_results: z.array(scriptResultSchema).optional(),
+})
+
+export const jobStatusSchema = z.enum([
+  "received",
+  "accepted",
+  "awaiting_approval",
+  "blocked",
+  "session_created",
+  "running",
+  "reporting",
+  "completed",
+  "failed",
+  "timed_out",
+  "callback_failed",
+])
+
+export const jobPushEventKindSchema = z.enum(["status_changed", "approval_requested", "result", "handoff"])
+
+export const jobHandoffPayloadSchema = z.object({
+  summary: z.string().min(1).max(4096),
+  outcome: z.enum(["completed", "failed", "timed_out", "callback_failed"]),
+  sha: z.string().regex(/^[0-9a-f]{40,64}$/).optional(),
+  findings_count: z.number().int().nonnegative().optional(),
+  artifacts: z.array(z.object({ type: z.string().min(1), path: z.string().min(1) })).optional(),
+})
+
+export const jobStatusEventSchema = z.object({
+  job_id: jobIdSchema,
+  seq: z.number().int().positive(),
+  kind: jobPushEventKindSchema,
+  source_agent_id: z.string().min(1),
+  target_agent_id: z.string().min(1),
+  status: jobStatusSchema,
+  occurred_at: z.string().min(1),
+  error: z.string().max(2000).optional(),
+  summary: z.string().max(4096).optional(),
+  approve_hint: z.string().min(1).max(512).optional(),
+  handoff: jobHandoffPayloadSchema.optional(),
 })

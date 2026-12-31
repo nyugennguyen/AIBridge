@@ -150,16 +150,19 @@ export async function runVerify(profileName: string, deps?: VerifyDeps): Promise
     configReadError = err
   }
 
-  // A profile without `role`/`runtime` keys predates them and is worker + opencode.
+  // A profile without `accept_jobs`/`role`/`runtime` keys predates them and accepts jobs via opencode.
   const { role, runtime } = nodeRoleFromConfig(configData)
+  const hasAcceptJobs = typeof configData?.accept_jobs === "boolean"
+  const hasLegacyRole = configData !== null && parseNodeRole(configData.role) !== null
   checks.push({
     name: "node-role",
-    status: "pass",
+    status: hasLegacyRole ? "warn" : "pass",
     message: `Node role: ${role}${runtime !== null ? ` (runtime: ${runtime})` : ""}`,
-    detail:
-      configData !== null && parseNodeRole(configData.role) !== null
+    detail: hasLegacyRole
+      ? `Deprecated "role" key present; replace with "accept_jobs": ${role !== "orchestrator"} (removed in 4.0.0).`
+      : hasAcceptJobs
         ? undefined
-        : "No role in the profile; checking as a worker running OpenCode.",
+        : "No accept_jobs or role in the profile; checking as a worker running OpenCode.",
   })
 
   // ── 2. Check Host Prerequisites (per role) ─────────────────────────

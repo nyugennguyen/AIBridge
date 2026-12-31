@@ -6,7 +6,7 @@
 import { readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { bridgeConfigSchema, triggerResponseSchema } from "../../../src/config/schemas.js"
+import { bridgeConfigSchema, resolveAcceptJobs, triggerResponseSchema } from "../../../src/config/schemas.js"
 
 const CONFIG_DIRECTORY = join(import.meta.dirname, "../../../config")
 
@@ -40,14 +40,44 @@ describe("bridge config back-compat", () => {
   it("accepts exactly the keys the setup wizard writes", () => {
     const base = readExample("dev-main.example.json")
     for (const role of ["worker", "orchestrator", "both"]) {
-      for (const kind of ["opencode", "claude"]) {
+      for (const kind of ["opencode", "claude", "codex"]) {
         const parsed = bridgeConfigSchema.parse({ ...base, bridge: { ...(base.bridge as object), ingress_mode: "engine" }, role, runtime: { kind } })
         expect(parsed.role).toBe(role)
         expect(parsed.runtime.kind).toBe(kind)
       }
     }
     expect(bridgeConfigSchema.safeParse({ ...base, role: "leader" }).success).toBe(false)
-    expect(bridgeConfigSchema.safeParse({ ...base, runtime: { kind: "codex" } }).success).toBe(false)
+    expect(bridgeConfigSchema.safeParse({ ...base, runtime: { kind: "unknown" } }).success).toBe(false)
+  })
+
+  it("allows accept_jobs: false and role: orchestrator without an opencode block", () => {
+    const { opencode: _opencode, ...raw } = readExample("test-vps.example.json")
+    const engineRaw = { ...raw, bridge: { ...(raw.bridge as object), ingress_mode: "engine" } }
+    const withAcceptJobs = bridgeConfigSchema.parse({ ...engineRaw, accept_jobs: false })
+    expect(resolveAcceptJobs(withAcceptJobs)).toBe(false)
+    expect(withAcceptJobs.opencode).toBeUndefined()
+
+    const withRole = bridgeConfigSchema.parse({ ...engineRaw, role: "orchestrator" })
+    expect(resolveAcceptJobs(withRole)).toBe(false)
+    expect(withRole.opencode).toBeUndefined()
+  })
+
+  it("defaults resolveAcceptJobs to true", () => {
+    expect(resolveAcceptJobs({})).toBe(true)
+    expect(resolveAcceptJobs({ role: "worker" })).toBe(true)
+    expect(resolveAcceptJobs({ role: "both" })).toBe(true)
+    expect(resolveAcceptJobs({ role: "orchestrator", accept_jobs: true })).toBe(true)
+  })
+
+  it("rejects accept_jobs: false behind router ingress mode", () => {
+    const base = readExample("dev-main.example.json")
+    const result = bridgeConfigSchema.safeParse({
+      ...base,
+      accept_jobs: false,
+      bridge: { ...(base.bridge as object), ingress_mode: "router" },
+    })
+    expect(result.success).toBe(false)
+    expect(result.error?.issues[0]?.path).toEqual(["bridge", "ingress_mode"])
   })
 })
 

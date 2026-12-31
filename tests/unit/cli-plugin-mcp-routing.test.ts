@@ -20,7 +20,7 @@ describe("aibr plugin / aibr mcp routing", () => {
   it("prints command help for `plugin --help` and exits 0", async () => {
     const { deps: d, out } = deps({ runPlugin: async () => 99 })
     expect(await runCli(["plugin", "--help"], d)).toBe(0)
-    expect(out()).toContain("aibr plugin install <claude|antigravity>")
+    expect(out()).toContain("aibr plugin install <claude|antigravity|codex|opencode>")
   })
 
   it("routes mcp serve/summary with the remaining argv", async () => {

@@ -1,6 +1,8 @@
 import type { FastifyInstance } from "fastify"
 import type { AppDependencies } from "../app.js"
+import { resolveAcceptJobs } from "../../config/schemas.js"
 import type { BridgeConfig } from "../../config/types.js"
+import type { InstalledRuntimeSummary } from "../../runtime/discovery.js"
 
 /**
  * The work this node ACCEPTS, flattened out of `security.allowed_sources`.
@@ -33,12 +35,16 @@ export function acceptedCapabilities(config: BridgeConfig): readonly string[] {
 
 export interface HealthResponse {
   readonly ok: boolean
+  /** Whether this node accepts `/trigger` jobs (3.3.0, ADR 0015). */
+  readonly accept_jobs: boolean
   /** OpenCode reachability. Present on OpenCode nodes only. */
   readonly opencode?: boolean
   /** The executing runtime. Present on non-OpenCode nodes only, so an OpenCode node's body is unchanged. */
-  readonly runtime?: "claude"
+  readonly runtime?: "claude" | "codex"
   readonly agent_id: string
   readonly capabilities: readonly string[]
+  /** Local runtime CLIs discovered on this node. Present only when supplied on dependencies. */
+  readonly installed_runtimes?: InstalledRuntimeSummary[]
 }
 
 export function registerHealthRoute(app: FastifyInstance, dependencies: AppDependencies): void {
@@ -98,19 +104,35 @@ export function registerHealthRoute(app: FastifyInstance, dependencies: AppDepen
   // names: discovery answers "what will you accept from me", not "what is
   // configured".
   app.get("/health", async (): Promise<HealthResponse> => {
-    if (dependencies.config.runtime?.kind === "claude") {
+    const installedRuntimes = dependencies.installedRuntimes
+    const withRuntimes = installedRuntimes !== undefined ? { installed_runtimes: installedRuntimes } : {}
+    if (!resolveAcceptJobs(dependencies.config)) {
       return {
         ok: true,
-        runtime: "claude",
+        accept_jobs: false,
+        agent_id: dependencies.config.agent_id,
+        capabilities: [],
+        ...withRuntimes,
+      }
+    }
+    const kind = dependencies.config.runtime?.kind
+    if (kind === "claude" || kind === "codex") {
+      return {
+        ok: true,
+        accept_jobs: true,
+        runtime: kind,
         agent_id: dependencies.config.agent_id,
         capabilities: acceptedCapabilities(dependencies.config),
+        ...withRuntimes,
       }
     }
     return {
       ok: true,
+      accept_jobs: true,
       opencode: await dependencies.opencodeClient.health(),
       agent_id: dependencies.config.agent_id,
       capabilities: acceptedCapabilities(dependencies.config),
+      ...withRuntimes,
     }
   })
 }

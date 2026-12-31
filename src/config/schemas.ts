@@ -328,6 +328,7 @@ export const bridgeConfigSchema = z.object({
   timeouts: z.object({
     default_job_seconds: z.number().int().positive(),
     callback_retry_attempts: z.number().int().nonnegative(),
+    worker_lost_seconds: z.number().int().positive().optional(),
   }),
   planning: z.object({
     plan_annotator_enabled: z.boolean(),

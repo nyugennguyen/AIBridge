@@ -16,18 +16,23 @@ import { afterEach, describe, expect, it } from "vitest"
 import { CallbackReporter } from "../../src/callback/reporter.js"
 import { runEnrollCommand } from "../../src/cli/enroll.js"
 import { bridgeConfigSchema } from "../../src/config/schemas.js"
+import { effectiveRuntimeKind } from "../../src/config/schemas.js"
 import type { BridgeConfig } from "../../src/config/types.js"
 import { resolveProfilePaths } from "../../src/host/paths.js"
 import { readConfig, writeConfig } from "../../src/host/profile-store.js"
 import { FileDispatchLedger } from "../../src/jobs/dispatch-ledger.js"
 import { JobManager } from "../../src/jobs/manager.js"
+import { createTerminalJobReporter } from "../../src/jobs/report.js"
 import { JsonFileJobStore } from "../../src/jobs/store.js"
 import { BridgeTools, defaultBridgeToolDeps } from "../../src/mcp/bridge-tools.js"
+import type { OpencodeEvent } from "../../src/opencode/types.js"
 import { FilePeerStore } from "../../src/pairing/peer-store.js"
 import { createPairingAcceptor } from "../../src/pairing/service.js"
 import { createProfileRequestSigner, signedRequestHeaders } from "../../src/pairing/signer.js"
 import { loadOrCreateNodeKey } from "../../src/pairing/files.js"
 import { createRequestIdentityGuard } from "../../src/pairing/verifier.js"
+import { JobRunner } from "../../src/runtime/job-runner.js"
+import { createOpencodeDriver } from "../../src/runtime/opencode-driver.js"
 import { createApp } from "../../src/server/app.js"
 import { FakeOpencodeClient, FakeTaskGraphSyncer, testConfig } from "./fixtures.js"
 
@@ -97,26 +102,45 @@ describe("two-node loopback flow: orchestrator-only + worker (3.3-E1-T9)", () =>
       dispatchLedger: orchLedger,
     })
 
+    class LoopbackOpencodeClient extends FakeOpencodeClient {
+      override async subscribeEvents(): Promise<AsyncIterable<OpencodeEvent>> {
+        return (async function* () {
+          yield {
+            type: "message.part.updated",
+            properties: { part: { type: "text", text: "two-node loop succeeded" } },
+          }
+          yield { type: "session.idle", properties: {} }
+        })()
+      }
+    }
+    const workerOpencode = new LoopbackOpencodeClient()
+    const workerJobManager = new JobManager(new JsonFileJobStore(join(workerPaths.stateDir, "jobs")))
+    const workerTaskGraphSyncer = new FakeTaskGraphSyncer()
+    const workerReportTerminalJob = createTerminalJobReporter({
+      jobManager: workerJobManager,
+      callbackReporter: workerReporter,
+      agentId: workerLive.agent_id,
+      bearerToken: TOKEN,
+    })
+    const workerJobRunner = new JobRunner({
+      config: workerLive,
+      jobManager: workerJobManager,
+      taskGraphSyncer: workerTaskGraphSyncer,
+      reportTerminalJob: workerReportTerminalJob,
+      drivers: { opencode: createOpencodeDriver({ client: workerOpencode, pollIntervalMs: 10 }) },
+      resolveRuntime: (job) => effectiveRuntimeKind(workerLive, job.trigger.project_dir),
+    })
+
     const workerApp = createApp({
       config: workerLive,
       bearerToken: TOKEN,
-      jobManager: new JobManager(new JsonFileJobStore(join(workerPaths.stateDir, "jobs"))),
-      opencodeClient: new FakeOpencodeClient(),
+      jobManager: workerJobManager,
+      opencodeClient: workerOpencode,
       callbackReporter: workerReporter,
-      monitorSession: async (job) => {
-        await workerReporter.send(job.trigger.callback_url, {
-          job_id: job.id,
-          source_agent_id: workerLive.agent_id,
-          target_agent_id: job.trigger.source_agent_id,
-          status: "completed",
-          summary: "two-node loop succeeded",
-          findings: [],
-          artifacts: [],
-          started_at: job.createdAt,
-          completed_at: new Date().toISOString(),
-        }, TOKEN)
-      },
-      taskGraphSyncer: new FakeTaskGraphSyncer(),
+      reportTerminalJob: workerReportTerminalJob,
+      jobRunner: workerJobRunner,
+      monitorSession: async () => undefined,
+      taskGraphSyncer: workerTaskGraphSyncer,
       requestIdentity: createRequestIdentityGuard({ mode: "required", peers: workerPeers }),
       pairing: createPairingAcceptor({
         config: workerLive,

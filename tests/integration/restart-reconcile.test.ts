@@ -23,8 +23,10 @@ import { INTERRUPTED_BY_RESTART, reconcileJobsAfterRestart, relaunchJobs } from 
 import { createTerminalJobReporter } from "../../src/jobs/report.js"
 import { JsonFileJobStore } from "../../src/jobs/store.js"
 import type { JobRecord } from "../../src/jobs/types.js"
+import type { SessionStatus } from "../../src/opencode/types.js"
 import type { ProcessHandle } from "../../src/runtime/claude-adapter.js"
 import { ClaudeJobRunner } from "../../src/runtime/claude-job-runner.js"
+import { STOPPED_BY_BRIDGE_SHUTDOWN } from "../../src/runtime/job-runner.js"
 import { relaunchClaudeJob } from "../../src/server/routes/claude-dispatch.js"
 import { FakeOpencodeClient, FakeTaskGraphSyncer, testConfig } from "./fixtures.js"
 
@@ -40,6 +42,9 @@ async function eventually(condition: () => boolean | Promise<boolean>, timeoutMs
 
 class RecordingOpencodeClient extends FakeOpencodeClient {
   readonly aborted: string[] = []
+  override async getSessionStatus(): Promise<SessionStatus> {
+    return "busy"
+  }
   override async abortSession(sessionId?: string): Promise<void> {
     this.aborted.push(String(sessionId))
   }
@@ -57,7 +62,7 @@ async function orchestrator(): Promise<Orchestrator> {
     let body = ""
     request.on("data", (chunk: Buffer) => (body += chunk.toString("utf8")))
     request.on("end", () => {
-      reports.push(JSON.parse(body) as ReportCallback)
+      if (request.url === "/report") reports.push(JSON.parse(body) as ReportCallback)
       response.writeHead(202, { "content-type": "application/json" }).end("{}")
     })
   })
@@ -182,14 +187,14 @@ describe("startBridge over an existing job store (OpenCode)", () => {
     expect((await bridge.jobManager.getJob("held")).status).toBe("awaiting_approval")
     expect((await bridge.jobManager.getJob("held")).launchStartedAt).toBeUndefined()
 
-    // A second restart: what was relaunched is now in flight, so it is
-    // interrupted and reported, never launched a second time.
+    // A graceful close stops runner-backed OpenCode jobs cleanly before the
+    // second bridge boots, so the second restart never relaunches them.
     await bridge.app.close()
     const again = new RecordingOpencodeClient()
     const second = await boot(configPath, stateDir, again)
     expect((await second.restartReconcile)?.relaunch).toEqual([])
     expect(again.createdSessions).toBe(0)
-    expect((await second.jobManager.getJob("fresh")).error).toBe(INTERRUPTED_BY_RESTART)
+    expect((await second.jobManager.getJob("fresh")).error).toBe(STOPPED_BY_BRIDGE_SHUTDOWN)
     expect((await second.jobManager.getJob("held")).status).toBe("awaiting_approval")
     await eventually(() => peer.reports.length === 5)
   })
@@ -306,7 +311,6 @@ describe("restart over an existing job store (Claude runner)", () => {
         jobManager: jobs,
         opencodeClient: new FakeOpencodeClient(),
         callbackReporter,
-        monitorSession: async () => undefined,
         taskGraphSyncer: new FakeTaskGraphSyncer(),
         claudeJobRunner: runner,
         reportTerminalJob,

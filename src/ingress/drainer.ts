@@ -94,6 +94,8 @@ export interface IngressDrainerDependencies {
   readonly monitorSession: (job: JobRecord) => Promise<void>
   /** Delivers the report of a job whose launch OpenCode refused. `aibr worker` always passes it. */
   readonly reportTerminalJob?: (job: JobRecord) => Promise<void>
+  /** Optional runner-aware launcher for unblocked dependent jobs in `processReport`. */
+  readonly launchUnblockedJob?: (job: JobRecord) => Promise<void>
   /** Optional; see {@link IngressLifecycleObserver} for why it is not a return value. */
   readonly observer?: IngressLifecycleObserver
   /** Where the drainer notes what it cannot surface otherwise. Default: stderr (the service's log file). */
@@ -108,6 +110,7 @@ export class IngressDrainer {
   readonly #taskGraphSyncer: TaskGraphSyncer
   readonly #monitorSession: (job: JobRecord) => Promise<void>
   readonly #reportTerminalJob?: (job: JobRecord) => Promise<void>
+  readonly #launchUnblockedJob?: (job: JobRecord) => Promise<void>
   readonly #observer?: IngressLifecycleObserver
   readonly #log: (level: "info" | "warn" | "error", message: string) => void
   private running = false
@@ -121,6 +124,7 @@ export class IngressDrainer {
     this.#taskGraphSyncer = dependencies.taskGraphSyncer
     this.#monitorSession = dependencies.monitorSession
     this.#reportTerminalJob = dependencies.reportTerminalJob
+    this.#launchUnblockedJob = dependencies.launchUnblockedJob
     this.#observer = dependencies.observer
     this.#log =
       dependencies.log ??
@@ -514,6 +518,10 @@ export class IngressDrainer {
     }
 
     for (const unblockedJob of unblocked) {
+      if (this.#launchUnblockedJob !== undefined) {
+        await this.#launchUnblockedJob(unblockedJob).catch(() => undefined)
+        continue
+      }
       try {
         const { running } = await startOpencodeSession(unblockedJob, {
           jobManager: this.#jobManager,

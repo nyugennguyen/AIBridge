@@ -22,7 +22,7 @@
 import { createRuntime, type Runtime, type RuntimeOptions } from "./runtime.js"
 import { IngressDrainer, type IngressLifecycleObserver } from "./drainer.js"
 import { reconcileJobsAfterRestart, startPeriodicSweep, type RestartReconcileResult } from "../jobs/reconcile.js"
-import { relaunchOpencodeJobs } from "../server/routes/opencode-dispatch.js"
+import { relaunchRunnerJobs } from "../server/routes/claude-dispatch.js"
 import { acquireStateLock, type StateLock } from "../host/state-lock.js"
 
 export const INGRESS_OUTBOX_ENV = "AIBRIDGE_INGRESS_OUTBOX"
@@ -162,15 +162,17 @@ async function startIngressWorkerHoldingLock(
     void runtime.reportTerminalJob(job)
   }
   // Awaited before the first drain, so a relaunch never races new work.
-  await relaunchOpencodeJobs(reconciled.relaunch, {
-      jobManager: runtime.jobManager,
-      opencodeClient: runtime.opencodeClient,
-      taskGraphSyncer: runtime.taskGraphSyncer,
-      monitorSession: runtime.monitorSession,
-      reportTerminalJob: runtime.reportTerminalJob,
-      callbackReporter: runtime.callbackReporter,
-      config: runtime.config,
-      bearerToken: options.bearerToken,
+  await relaunchRunnerJobs(reconciled.relaunch, {
+    jobManager: runtime.jobManager,
+    opencodeClient: runtime.opencodeClient,
+    taskGraphSyncer: runtime.taskGraphSyncer,
+    reportTerminalJob: runtime.reportTerminalJob,
+    callbackReporter: runtime.callbackReporter,
+    config: runtime.config,
+    bearerToken: options.bearerToken,
+    ...(runtime.jobRunner !== undefined ? { jobRunner: runtime.jobRunner } : {}),
+    ...(runtime.claudeJobRunner !== undefined ? { claudeJobRunner: runtime.claudeJobRunner } : {}),
+    ...(options.log !== undefined ? { log: options.log } : {}),
   })
   const restartReconcile = reconciled
   const stopSweep = startPeriodicSweep({

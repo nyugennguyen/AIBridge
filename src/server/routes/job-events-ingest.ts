@@ -9,24 +9,19 @@
  * - Verified signer id must equal `source_agent_id`, and `source_agent_id` must
  *   be in `security.allowed_sources` (`capabilities: []` suffices; never grants
  *   trigger rights).
- * - Deduplicates idempotently on `seq <= last_event_seq` and never regresses a
- *   terminal dispatch status back to a non-terminal status.
+ * - Applies atomically through `DispatchLedger.applyEvent()` so deduplication
+ *   on `seq <= last_event_seq` and terminal non-regression ("end once") hold
+ *   under concurrent requests.
  */
 import type { FastifyInstance } from "fastify"
 import { jobStatusEventSchema } from "../../config/schemas.js"
-import type { DispatchStatus } from "../../jobs/dispatch-ledger.js"
 import { createAuthProvider } from "../../security/auth-provider.js"
 import type { AppDependencies } from "../app.js"
 
-const TERMINAL_DISPATCH_STATUSES: ReadonlySet<DispatchStatus> = new Set([
-  "completed",
-  "failed",
-  "timed_out",
-  "callback_failed",
-  "worker_lost",
-])
-
-export function registerJobEventsIngestRoute(app: FastifyInstance, dependencies: AppDependencies): void {
+export function registerJobEventsIngestRoute(
+  app: FastifyInstance,
+  dependencies: AppDependencies,
+): void {
   const auth = createAuthProvider(
     dependencies.config.security.auth_mode,
     dependencies.bearerToken,
@@ -69,24 +64,32 @@ export function registerJobEventsIngestRoute(app: FastifyInstance, dependencies:
     }
 
     if (dependencies.dispatchLedger !== undefined) {
-      const existing = await dependencies.dispatchLedger.get(event.job_id)
-      if (existing === undefined) {
-        return reply.code(404).send({ error: `Unknown job_id "${event.job_id}"`, code: "unknown_job" })
-      }
-      if (event.seq <= existing.last_event_seq) {
-        return reply.code(202).send({ accepted: true, duplicate: true })
-      }
-      if (TERMINAL_DISPATCH_STATUSES.has(existing.last_status) && !TERMINAL_DISPATCH_STATUSES.has(event.status)) {
-        return reply.code(202).send({ accepted: true, duplicate: true })
-      }
-      const applied = await dependencies.dispatchLedger.applyEvent({
+      const result = await dependencies.dispatchLedger.applyEvent({
         job_id: event.job_id,
         seq: event.seq,
         status: event.status,
-        ...(event.error !== undefined ? { error: event.error } : {}),
+        kind: event.kind,
         occurred_at: event.occurred_at,
+        ...(event.error !== undefined ? { error: event.error } : {}),
+        ...(event.summary !== undefined ? { summary: event.summary } : {}),
+        ...(event.approve_hint !== undefined ? { approve_hint: event.approve_hint } : {}),
+        ...(event.handoff !== undefined ? { handoff: event.handoff } : {}),
       })
-      return reply.code(202).send({ accepted: true, duplicate: !applied.applied })
+      if (result.entry === undefined) {
+        return reply.code(404).send({ code: "unknown_job", error: "Unknown job" })
+      }
+      if (!result.applied) {
+        return reply.code(202).send({ accepted: true, duplicate: true })
+      }
+      if (dependencies.onDispatchEventApplied !== undefined) {
+        try {
+          await dependencies.onDispatchEventApplied(result.entry, event)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          dependencies.log?.("warn", `onDispatchEventApplied failed for job ${event.job_id} seq ${event.seq}: ${message}`)
+        }
+      }
+      return reply.code(202).send({ accepted: true, duplicate: false })
     }
 
     return reply.code(202).send({ accepted: true, duplicate: false })

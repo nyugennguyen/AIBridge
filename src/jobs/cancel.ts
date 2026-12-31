@@ -120,8 +120,10 @@ export async function cancelJob(jobId: string, dependencies: CancelDependencies)
     if (current === undefined) return { kind: "not_found" }
     return current.status === "awaiting_approval" ? { kind: "awaiting_approval", job: current } : { kind: "finished", job: current }
   }
-  if (ended.opencodeSessionId !== undefined && dependencies.abortOpencodeSession !== undefined) {
-    await dependencies.abortOpencodeSession(ended.opencodeSessionId).catch(() => undefined)
+  const opencodeSessionId =
+    ended.opencodeSessionId ?? (ended.runtime === "opencode" ? ended.runtimeSessionId : undefined)
+  if (opencodeSessionId !== undefined && dependencies.abortOpencodeSession !== undefined) {
+    await dependencies.abortOpencodeSession(opencodeSessionId).catch(() => undefined)
   }
   return await finish(ended, dependencies)
 }

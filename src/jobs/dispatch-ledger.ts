@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto"
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { z } from "zod"
+import { jobHandoffPayloadSchema } from "../config/schemas.js"
+import type { JobHandoffPayload, JobPushEventKind } from "../config/types.js"
 import { redactSecretsFromText } from "../runtime/sanitizer.js"
 
 export const dispatchStatusSchema = z.enum([
@@ -50,6 +52,9 @@ export const dispatchLedgerEntrySchema = z.object({
   last_event_at: z.string().optional(),
   last_report: dispatchReportSchema.optional(),
   error: z.string().optional(),
+  approve_hint: z.string().max(512).optional(),
+  last_event_summary: z.string().max(4096).optional(),
+  last_handoff: jobHandoffPayloadSchema.optional(),
   read: z.boolean(),
   dispatched_at: z.string(),
   updated_at: z.string(),
@@ -84,7 +89,11 @@ export interface ApplyEventInput {
   readonly job_id: string
   readonly seq: number
   readonly status?: DispatchStatus
+  readonly kind?: JobPushEventKind
   readonly error?: string
+  readonly summary?: string
+  readonly approve_hint?: string
+  readonly handoff?: JobHandoffPayload
   readonly occurred_at?: string
   readonly report?: DispatchReportSummary
 }
@@ -102,6 +111,10 @@ export interface DispatchLedger {
   applyReport(input: ApplyReportInput): Promise<DispatchLedgerEntry>
   markRead(jobId: string): Promise<boolean>
   markWorkerLost(jobId: string, at?: string): Promise<DispatchLedgerEntry | undefined>
+  markWorkerLostTransition(
+    jobId: string,
+    at?: string,
+  ): Promise<{ readonly transitioned: boolean; readonly entry?: DispatchLedgerEntry }>
 }
 
 interface LedgerFs {
@@ -122,10 +135,30 @@ export interface FileDispatchLedgerOptions {
 
 const TERMINAL_STATUSES = new Set<DispatchStatus>(["completed", "failed", "timed_out", "callback_failed", "worker_lost"])
 const ATTENTION_STATUSES = new Set<DispatchStatus>(["awaiting_approval", ...TERMINAL_STATUSES])
+const ERROR_STATUSES = new Set<DispatchStatus>(["blocked", "failed", "timed_out", "callback_failed", "worker_lost"])
+const WORKER_LOST_ELIGIBLE_STATUSES = new Set<DispatchStatus>(["accepted", "session_created", "running"])
+const MAX_ERROR_CHARS = 2000
+const MAX_APPROVE_HINT_CHARS = 512
 const MAX_SUMMARY_CHARS = 4096
 
+function sanitizeBoundedText(value: string, maxChars: number): string {
+  return redactSecretsFromText(value).slice(0, maxChars)
+}
+
+function sanitizeHandoff(handoff: JobHandoffPayload): JobHandoffPayload {
+  return {
+    summary: sanitizeBoundedText(handoff.summary, MAX_SUMMARY_CHARS),
+    outcome: handoff.outcome,
+    ...(handoff.sha !== undefined ? { sha: handoff.sha } : {}),
+    ...(handoff.findings_count !== undefined ? { findings_count: handoff.findings_count } : {}),
+    ...(handoff.artifacts !== undefined
+      ? { artifacts: handoff.artifacts.map((a) => ({ type: a.type, path: a.path })) }
+      : {}),
+  }
+}
+
 function sanitizeReport(report: DispatchReportSummary): DispatchReportSummary {
-  const summary = redactSecretsFromText(report.summary).slice(0, MAX_SUMMARY_CHARS)
+  const summary = sanitizeBoundedText(report.summary, MAX_SUMMARY_CHARS)
   return {
     status: report.status,
     summary,
@@ -228,18 +261,56 @@ export class FileDispatchLedger implements DispatchLedger {
       await this.syncFromDisk()
       const existing = this.entries.get(input.job_id)
       if (existing === undefined) return { applied: false }
+      if (input.seq < 0) return { applied: false, entry: existing }
       if (input.seq > 0 && input.seq <= existing.last_event_seq) {
+        return { applied: false, entry: existing }
+      }
+      if (input.seq === 0 && existing.last_event_seq > 0) {
+        return { applied: false, entry: existing }
+      }
+      if (TERMINAL_STATUSES.has(existing.last_status)) {
+        if (
+          input.kind === "handoff" &&
+          input.status === existing.last_status &&
+          input.seq > existing.last_event_seq &&
+          input.handoff !== undefined
+        ) {
+          const at = input.occurred_at ?? this.now()
+          const updated: DispatchLedgerEntry = {
+            ...existing,
+            last_event_seq: input.seq,
+            last_event_at: at,
+            last_handoff: sanitizeHandoff(input.handoff),
+            updated_at: at,
+          }
+          await this.commitWith(updated)
+          return { applied: true, entry: updated }
+        }
         return { applied: false, entry: existing }
       }
       const at = input.occurred_at ?? this.now()
       const nextStatus = input.status ?? existing.last_status
       const needsAttention = ATTENTION_STATUSES.has(nextStatus)
+      const nextError =
+        input.error !== undefined
+          ? sanitizeBoundedText(input.error, MAX_ERROR_CHARS)
+          : ERROR_STATUSES.has(nextStatus)
+            ? existing.error
+            : undefined
+      const { error: _staleError, ...base } = existing
       const updated: DispatchLedgerEntry = {
-        ...existing,
+        ...base,
         last_status: nextStatus,
         last_event_seq: Math.max(existing.last_event_seq, input.seq),
         last_event_at: at,
-        ...(input.error !== undefined ? { error: redactSecretsFromText(input.error) } : {}),
+        ...(nextError !== undefined ? { error: nextError } : {}),
+        ...(input.approve_hint !== undefined
+          ? { approve_hint: sanitizeBoundedText(input.approve_hint, MAX_APPROVE_HINT_CHARS) }
+          : {}),
+        ...(input.summary !== undefined
+          ? { last_event_summary: sanitizeBoundedText(input.summary, MAX_SUMMARY_CHARS) }
+          : {}),
+        ...(input.handoff !== undefined ? { last_handoff: sanitizeHandoff(input.handoff) } : {}),
         ...(input.report !== undefined ? { last_report: sanitizeReport(input.report) } : {}),
         read: needsAttention ? false : existing.read,
         updated_at: at,
@@ -255,13 +326,43 @@ export class FileDispatchLedger implements DispatchLedger {
       const at = input.completed_at || this.now()
       const report = sanitizeReport(input)
       const existing = this.entries.get(input.job_id)
-      const entry: DispatchLedgerEntry = {
-        ...(existing ?? {
+      if (existing === undefined) {
+        const entry: DispatchLedgerEntry = {
           job_id: input.job_id,
           peer: input.peer,
+          last_status: report.status,
           last_event_seq: 0,
+          last_report: report,
+          read: false,
           dispatched_at: input.started_at || at,
-        }),
+          updated_at: at,
+        }
+        await this.commitWith(entry)
+        return entry
+      }
+      if (TERMINAL_STATUSES.has(existing.last_status)) {
+        if (existing.last_report !== undefined) {
+          if (existing.last_status !== report.status) {
+            return existing
+          }
+          if (existing.last_report.status === report.status && existing.last_report.summary === report.summary) {
+            return existing
+          }
+        }
+        const entry: DispatchLedgerEntry = {
+          ...existing,
+          last_report: report,
+          read: false,
+          updated_at: at,
+        }
+        await this.commitWith(entry)
+        return entry
+      }
+      const { error: _staleError, ...base } = existing
+      const keepError = ERROR_STATUSES.has(report.status) && existing.error !== undefined
+      const entry: DispatchLedgerEntry = {
+        ...base,
+        ...(keepError ? { error: existing.error } : {}),
         last_status: report.status,
         last_report: report,
         read: false,
@@ -298,6 +399,29 @@ export class FileDispatchLedger implements DispatchLedger {
       }
       await this.commitWith(updated)
       return updated
+    })
+  }
+
+  async markWorkerLostTransition(
+    jobId: string,
+    at?: string,
+  ): Promise<{ readonly transitioned: boolean; readonly entry?: DispatchLedgerEntry }> {
+    return this.enqueue(async () => {
+      await this.syncFromDisk()
+      const existing = this.entries.get(jobId)
+      if (existing === undefined) return { transitioned: false }
+      if (!WORKER_LOST_ELIGIBLE_STATUSES.has(existing.last_status)) {
+        return { transitioned: false, entry: existing }
+      }
+      const updated: DispatchLedgerEntry = {
+        ...existing,
+        last_status: "worker_lost",
+        error: "worker lost",
+        read: false,
+        updated_at: at ?? this.now(),
+      }
+      await this.commitWith(updated)
+      return { transitioned: true, entry: updated }
     })
   }
 

@@ -618,6 +618,12 @@
           "minimum": 0,
           "maximum": 9007199254740991,
           "title": "BridgeConfigTimeoutsCallbackRetryAttempts"
+        },
+        "worker_lost_seconds": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991,
+          "title": "BridgeConfigTimeoutsWorkerLostSeconds"
         }
       },
       "required": [

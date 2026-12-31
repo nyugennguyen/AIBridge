@@ -1,9 +1,16 @@
 import { describe, expect, it } from "vitest"
-import { buildTestApp } from "./fixtures.js"
+import type { SessionStatus } from "../../src/opencode/types.js"
+import { buildTestApp, FakeOpencodeClient } from "./fixtures.js"
+
+class BusyOpencodeClient extends FakeOpencodeClient {
+  override async getSessionStatus(): Promise<SessionStatus> {
+    return "busy"
+  }
+}
 
 describe("report flow", () => {
   it("unblocks a matching remote dependency after an authenticated completion report", async () => {
-    const { app, jobManager, opencode } = await buildTestApp()
+    const { app, jobManager, opencode } = await buildTestApp({ opencodeClient: new BusyOpencodeClient() })
     const blocked = await jobManager.createJob({
       job_id: "job_waiting",
       source_agent_id: "dev-main",
@@ -36,6 +43,11 @@ describe("report flow", () => {
     })
 
     expect(response.statusCode).toBe(202)
+    // `POST /report` launches unblocked dependents asynchronously via `launchUnblockedJob`.
+    const deadline = Date.now() + 2_000
+    while ((await jobManager.getJob(blocked.id)).status !== "running" && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
     expect((await jobManager.getJob(blocked.id)).status).toBe("running")
     expect(opencode.createdSessions).toBe(1)
   })

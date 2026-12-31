@@ -190,6 +190,7 @@ export async function defaultDoctor(argv: readonly string[], host: QuickstartHos
   const service = await serviceCommandDeps(host)
   const { BunPlatformInspector } = await import("../host/runtime.js")
   const { BridgeTools, defaultBridgeToolDeps } = await import("../mcp/bridge-tools.js")
+  const { discoverInstalledRuntimes } = await import("../runtime/discovery.js")
   const report = await buildDoctorReport(
     profile,
     {
@@ -222,6 +223,7 @@ export async function defaultDoctor(argv: readonly string[], host: QuickstartHos
       statusFacts: (p) => gatherStatusFacts(p, service),
       ping: (p, target) => new BridgeTools(defaultBridgeToolDeps(), p).ping(target),
       linger: () => lingerEnabled({ runner: run, env: process.env }),
+      discoverRuntimes: () => discoverInstalledRuntimes({ nodeId: profile }),
     },
     { ping },
   )

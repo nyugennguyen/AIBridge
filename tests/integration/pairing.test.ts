@@ -25,6 +25,8 @@ import { FilePeerStore } from "../../src/pairing/peer-store.js"
 import { createPairingAcceptor } from "../../src/pairing/service.js"
 import { createProfileRequestSigner } from "../../src/pairing/signer.js"
 import { createRequestIdentityGuard } from "../../src/pairing/verifier.js"
+import { JobRunner } from "../../src/runtime/job-runner.js"
+import { createOpencodeDriver } from "../../src/runtime/opencode-driver.js"
 import { createApp } from "../../src/server/app.js"
 import { FakeOpencodeClient, FakeTaskGraphSyncer, testConfig } from "./fixtures.js"
 
@@ -75,14 +77,25 @@ async function setup() {
 
   // The running worker bridge: live config object, guard + /enroll over its stateDir.
   const live = bridgeConfigSchema.parse(await readConfig(workerConfigPath))
+  const jobManager = new JobManager(new JsonFileJobStore(await mkdtemp(join(tmpdir(), "aibr-pairing-jobs-"))))
+  const opencodeClient = new FakeOpencodeClient()
+  const taskGraphSyncer = new FakeTaskGraphSyncer()
+  const jobRunner = new JobRunner({
+    config: live,
+    jobManager,
+    taskGraphSyncer,
+    drivers: { opencode: createOpencodeDriver({ client: opencodeClient, pollIntervalMs: 10 }) },
+    reportTerminalJob: async () => undefined,
+  })
   const app = createApp({
     config: live,
     bearerToken: TOKEN,
-    jobManager: new JobManager(new JsonFileJobStore(await mkdtemp(join(tmpdir(), "aibr-pairing-jobs-")))),
-    opencodeClient: new FakeOpencodeClient(),
+    jobManager,
+    opencodeClient,
     callbackReporter: new CallbackReporter({ attempts: 1, baseDelayMs: 1, fetcher: async () => new Response(null, { status: 200 }) }),
     monitorSession: async () => undefined,
-    taskGraphSyncer: new FakeTaskGraphSyncer(),
+    taskGraphSyncer,
+    jobRunner,
     requestIdentity: createRequestIdentityGuard({ mode: "required", peers: new FilePeerStore(workerPaths.stateDir) }),
     pairing: createPairingAcceptor({ config: live, configPath: workerConfigPath, stateDir: workerPaths.stateDir, bearerToken: TOKEN }),
   })

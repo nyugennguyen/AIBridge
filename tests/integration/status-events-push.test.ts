@@ -304,4 +304,118 @@ describe("POST /jobs/events & StatusEventPusher (3.3-E4-T3, ADR 0018)", () => {
     expect(row?.terminal_error).toBe("peer_unsupported")
     outbox.close()
   })
+
+  it("persists approve_hint, summary, and handoff and rejects concurrent/terminal-to-different-terminal races atomically", async () => {
+    const h = await makeSignedHarness()
+    await h.orchLedger.recordDispatch({ job_id: "job_race", peer: "worker-node", status: "accepted" })
+    const appliedEvents: Array<{ job_id: string; seq: number; status: string }> = []
+    const appWithHook = createApp({
+      config: h.orchConfig,
+      bearerToken: TOKEN,
+      jobManager: new JobManager(new JsonFileJobStore(join(h.orchState, "jobs"))),
+      opencodeClient: new FakeOpencodeClient(),
+      callbackReporter: new CallbackReporter({ attempts: 1, baseDelayMs: 1 }),
+      monitorSession: async () => undefined,
+      taskGraphSyncer: new FakeTaskGraphSyncer(),
+      requestIdentity: createRequestIdentityGuard({ mode: "off", peers: h.orchPeers }),
+      dispatchLedger: h.orchLedger,
+      onDispatchEventApplied: (entry, ev) => {
+        appliedEvents.push({ job_id: entry.job_id, seq: ev.seq, status: entry.last_status })
+      },
+    } as Parameters<typeof createApp>[0])
+
+    const sendSigned = async (body: Record<string, unknown>) =>
+      appWithHook.inject({
+        method: "POST",
+        url: "/jobs/events",
+        headers: {
+          authorization: `Bearer ${TOKEN}`,
+          "content-type": "application/json",
+          ...signedRequestHeaders({
+            key: h.workerKey,
+            agentId: "worker-node",
+            method: "POST",
+            url: "http://127.0.0.1:8787/jobs/events",
+            body,
+            now: Date.now(),
+          }),
+        },
+        payload: body,
+      })
+
+    const approvalBody = {
+      job_id: "job_race",
+      seq: 1,
+      kind: "approval_requested",
+      source_agent_id: "worker-node",
+      target_agent_id: "orch-node",
+      status: "awaiting_approval",
+      occurred_at: "2026-12-26T00:00:01.000Z",
+      approve_hint: "aibr approve job_race",
+    }
+    const approvalRes = await sendSigned(approvalBody)
+    expect(approvalRes.statusCode).toBe(202)
+    expect(approvalRes.json()).toEqual({ accepted: true, duplicate: false })
+    expect((await h.orchLedger.get("job_race"))?.approve_hint).toBe("aibr approve job_race")
+
+    // Fire concurrent duplicate seq=2 events: exactly one must win duplicate: false.
+    const dupA = {
+      ...approvalBody,
+      seq: 2,
+      kind: "result",
+      status: "completed",
+      summary: "finished ok",
+      occurred_at: "2026-12-26T00:00:02.000Z",
+    }
+    const dupB = {
+      ...approvalBody,
+      seq: 2,
+      kind: "result",
+      status: "failed",
+      error: "should lose",
+      occurred_at: "2026-12-26T00:00:02.000Z",
+    }
+    const [resA, resB] = await Promise.all([sendSigned(dupA), sendSigned(dupB)])
+    expect(resA.statusCode).toBe(202)
+    expect(resB.statusCode).toBe(202)
+    const dupFlags = [resA.json().duplicate, resB.json().duplicate].sort()
+    expect(dupFlags).toEqual([false, true])
+
+    const winner = (await h.orchLedger.get("job_race"))!
+    const oppositeStatus = winner.last_status === "completed" ? "failed" : "completed"
+
+    // Terminal -> different terminal rejected.
+    const diffTermRes = await sendSigned({
+      ...approvalBody,
+      seq: 3,
+      kind: "result",
+      status: oppositeStatus,
+      occurred_at: "2026-12-26T00:00:03.000Z",
+    })
+    expect(diffTermRes.statusCode).toBe(202)
+    expect(diffTermRes.json()).toEqual({ accepted: true, duplicate: true })
+    expect((await h.orchLedger.get("job_race"))?.last_status).toBe(winner.last_status)
+
+    // Same-terminal handoff attaches last_handoff and triggers hook once.
+    const handoffRes = await sendSigned({
+      ...approvalBody,
+      seq: 4,
+      kind: "handoff",
+      status: winner.last_status,
+      occurred_at: "2026-12-26T00:00:04.000Z",
+      handoff: {
+        summary: "handoff summary",
+        outcome: winner.last_status,
+        findings_count: 1,
+      },
+    })
+    expect(handoffRes.statusCode).toBe(202)
+    expect(handoffRes.json()).toEqual({ accepted: true, duplicate: false })
+    expect((await h.orchLedger.get("job_race"))?.last_handoff?.summary).toBe("handoff summary")
+    expect(appliedEvents.filter((e) => e.seq === 2)).toHaveLength(1)
+    expect(appliedEvents.some((e) => e.seq === 4)).toBe(true)
+    if (winner.last_status === "completed") {
+      expect(winner.last_event_summary).toBe("finished ok")
+    }
+  })
 })

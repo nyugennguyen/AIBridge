@@ -21,7 +21,10 @@ import type { RequestIdentityGuard } from "../pairing/verifier.js"
 import type { PairingAcceptor } from "../pairing/service.js"
 import type { RepoWorkspaceManager } from "../runtime/repo-workspace.js"
 import { InMemoryApprovalLedger, type ApprovalLedger } from "../jobs/approval-ledger.js"
-import type { DispatchLedger } from "../jobs/dispatch-ledger.js"
+import type { DispatchLedger, DispatchLedgerEntry } from "../jobs/dispatch-ledger.js"
+import type { JobStatusEvent } from "../config/types.js"
+import type { MemoryRepository } from "../memory/ports.js"
+import type { InstalledRuntimeSummary } from "../runtime/discovery.js"
 import { registerOperatorRoutes } from "./routes/operator.js"
 
 export interface AppJobRunnerLaunch {
@@ -108,6 +111,12 @@ export interface AppDependencies {
   approvalLedger?: ApprovalLedger
   /** Durable requester-side dispatch ledger updated when `/report` arrives (3.3.0). */
   readonly dispatchLedger?: DispatchLedger
+  /** Optional local runtime CLI discovery summaries exposed on `GET /health` (3.3.0). */
+  readonly installedRuntimes?: InstalledRuntimeSummary[]
+  /** Optional project memory repository for persisting `/report` handoffs (3.3.0). */
+  readonly memoryRepository?: MemoryRepository
+  /** Optional hook invoked after a pushed `/jobs/events` status event mutates the dispatch ledger. */
+  readonly onDispatchEventApplied?: (entry: DispatchLedgerEntry, event: JobStatusEvent) => Promise<void> | void
   /** Delivers the report of a job an operator ended (reject / expiry). Defaults to one built from `callbackReporter`. */
   reportTerminalJob?: (job: JobRecord) => Promise<void>
   /** The profile this bridge serves; only used to print an exact `aibr approve` hint. */

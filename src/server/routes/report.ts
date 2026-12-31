@@ -2,10 +2,11 @@ import type { FastifyInstance } from "fastify"
 import { reportCallbackSchema } from "../../config/schemas.js"
 import { createAuthProvider } from "../../security/auth-provider.js"
 import { requireIdentityGuard } from "../../pairing/verifier.js"
-import { startOpencodeSession } from "../../opencode/launch.js"
 import { RemoteReportApplyError, type DependentsOutcome } from "../../jobs/manager.js"
+import type { DispatchLedgerEntry } from "../../jobs/dispatch-ledger.js"
+import { writeReportHandoffToMemory } from "../../memory/handoff-writer.js"
 import type { AppDependencies } from "../app.js"
-import { terminalReporter } from "./claude-dispatch.js"
+import { launchUnblockedJob, terminalReporter } from "./claude-dispatch.js"
 
 export function registerReportRoute(app: FastifyInstance, dependencies: AppDependencies): void {
   const auth = createAuthProvider(
@@ -37,8 +38,9 @@ export function registerReportRoute(app: FastifyInstance, dependencies: AppDepen
     if (!source) return reply.code(403).send({ error: `Source ${report.source_agent_id} is not authorized` })
 
     // Persist report durably in requester's dispatch ledger BEFORE 202 (ADR 0018, §3.3 inv 4).
+    let ledgerEntry: DispatchLedgerEntry | undefined
     if (dependencies.dispatchLedger !== undefined) {
-      await dependencies.dispatchLedger.applyReport({
+      ledgerEntry = await dependencies.dispatchLedger.applyReport({
         job_id: report.job_id,
         peer: report.source_agent_id,
         status: report.status,
@@ -49,6 +51,25 @@ export function registerReportRoute(app: FastifyInstance, dependencies: AppDepen
         completed_at: report.completed_at,
         ...(report.sha !== undefined ? { sha: report.sha } : {}),
       })
+    }
+
+    if (dependencies.memoryRepository !== undefined) {
+      try {
+        const result = await writeReportHandoffToMemory({
+          report,
+          config: dependencies.config,
+          ...(ledgerEntry !== undefined ? { ledgerEntry } : {}),
+          memoryRepository: dependencies.memoryRepository,
+        })
+        if (!result.ok) {
+          dependencies.log?.("warn", `memory handoff write failed for job ${report.job_id}: ${result.error ?? "unknown error"}`)
+        }
+      } catch (error) {
+        dependencies.log?.(
+          "warn",
+          `memory handoff write failed for job ${report.job_id}: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
     }
 
     let outcome: DependentsOutcome
@@ -81,13 +102,7 @@ export function registerReportRoute(app: FastifyInstance, dependencies: AppDepen
       })
     }
     for (const job of unblocked) {
-      try {
-        const { running } = await startOpencodeSession(job, { ...dependencies, reportTerminalJob: terminalReporter(dependencies) })
-        void dependencies.monitorSession(running)
-      } catch {
-        // OpenCode refused: the job is already failed and reported. The marker
-        // refused: another path owns this job; leave it alone.
-      }
+      void launchUnblockedJob(job, dependencies)
     }
     if (failure !== undefined) throw failure.reason
     dependencies.shadowMirror?.mirrorReport(request.body, true)

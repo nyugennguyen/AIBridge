@@ -198,9 +198,9 @@ export class JobManager {
   }
 
   /**
-   * Binds a job to a non-OpenCode runtime session. Same lifecycle step as
-   * `attachSession` (`session_created`), but the id lives in its own field so
-   * `opencodeSessionId` keeps meaning exactly what it says.
+   * Binds a job to a runtime session. Same lifecycle step as `attachSession`
+   * (`session_created`). For OpenCode jobs, `opencodeSessionId` is also set
+   * alongside `runtimeSessionId` for backwards compatibility.
    */
   async attachRuntimeSession(
     id: string,
@@ -208,7 +208,11 @@ export class JobManager {
     runtimeSessionId: string,
     now = new Date().toISOString(),
   ): Promise<JobRecord> {
-    return this.transition(id, "session_created", now, { runtime, runtimeSessionId })
+    return this.transition(id, "session_created", now, {
+      runtime,
+      runtimeSessionId,
+      ...(runtime === "opencode" ? { opencodeSessionId: runtimeSessionId } : {}),
+    })
   }
 
   /**

@@ -7,8 +7,12 @@
  * correctly derived, and nothing else came along with them.
  */
 
+import Fastify from "fastify"
 import { describe, expect, it } from "vitest"
 import type { BridgeConfig } from "../../../src/config/types.js"
+import type { InstalledRuntimeSummary } from "../../../src/runtime/discovery.js"
+import type { AppDependencies } from "../../../src/server/app.js"
+import { registerHealthRoute } from "../../../src/server/routes/health.js"
 import { buildTestApp, FakeOpencodeClient, testConfig } from "../../integration/fixtures.js"
 
 /** A peer that answers to `probe-target` and accepts three overlapping capabilities. */
@@ -133,5 +137,61 @@ describe("GET /health discovery identity", () => {
     // `agents[]` in `testConfig()` grants "development"; the accepted vocabulary
     // is inbound, so a capability this node can CALL must not appear.
     expect(body).not.toContain("development")
+  })
+
+  it("advertises installed_runtimes only when supplied on dependencies", async () => {
+    const installedRuntimes: InstalledRuntimeSummary[] = [
+      { kind: "opencode", available: false, reason: 'Executable "opencode" was not found on PATH.' },
+      { kind: "claude", available: true, version: "1.2.3", binary_path: "/usr/local/bin/claude" },
+      { kind: "codex", available: true, version: "0.4.0", binary_path: "/usr/local/bin/codex" },
+    ]
+
+    const appOpencode = Fastify()
+    registerHealthRoute(appOpencode, {
+      config: discoveryConfig(),
+      opencodeClient: new FakeOpencodeClient(),
+      installedRuntimes,
+    } as unknown as AppDependencies)
+    const opencodeRes = await appOpencode.inject({ method: "GET", url: "/health" })
+    expect(opencodeRes.statusCode).toBe(200)
+    expect(opencodeRes.json()).toEqual({
+      ok: true,
+      accept_jobs: true,
+      opencode: true,
+      agent_id: "probe-target",
+      capabilities: ["analysis", "deployment", "testing"],
+      installed_runtimes: installedRuntimes,
+    })
+
+    const appCodex = Fastify()
+    registerHealthRoute(appCodex, {
+      config: { ...discoveryConfig(), runtime: { kind: "codex" } },
+      opencodeClient: new FakeOpencodeClient(),
+      installedRuntimes,
+    } as unknown as AppDependencies)
+    const codexRes = await appCodex.inject({ method: "GET", url: "/health" })
+    expect(codexRes.json()).toEqual({
+      ok: true,
+      accept_jobs: true,
+      runtime: "codex",
+      agent_id: "probe-target",
+      capabilities: ["analysis", "deployment", "testing"],
+      installed_runtimes: installedRuntimes,
+    })
+
+    const appOrch = Fastify()
+    registerHealthRoute(appOrch, {
+      config: { ...discoveryConfig(), accept_jobs: false },
+      opencodeClient: new FakeOpencodeClient(),
+      installedRuntimes,
+    } as unknown as AppDependencies)
+    const orchRes = await appOrch.inject({ method: "GET", url: "/health" })
+    expect(orchRes.json()).toEqual({
+      ok: true,
+      accept_jobs: false,
+      agent_id: "probe-target",
+      capabilities: [],
+      installed_runtimes: installedRuntimes,
+    })
   })
 })

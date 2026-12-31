@@ -174,6 +174,12 @@ export interface JobRunnerOptions {
   readonly jobManager: JobManager
   /** Delivers the report of a terminal job (`createTerminalJobReporter`). */
   readonly reportTerminalJob: (job: JobRecord) => Promise<void>
+  /**
+   * Optional hook invoked after a job reaches a terminal state and task-graph
+   * sync completes. When provided, it replaces the default `reportTerminalJob`
+   * call so callers can settle/unblock local dependents before reporting.
+   */
+  readonly onJobEnded?: (terminal: JobRecord) => Promise<void>
   readonly taskGraphSyncer?: TaskGraphSyncer
   /** Single driver used for every job when `drivers` is not provided. */
   readonly driver?: RuntimeDriver
@@ -231,6 +237,7 @@ export class JobRunner {
   readonly #config: BridgeConfig
   readonly #jobManager: JobManager
   readonly #reportTerminalJob: (job: JobRecord) => Promise<void>
+  readonly #onJobEnded?: (terminal: JobRecord) => Promise<void>
   readonly #taskGraphSyncer?: TaskGraphSyncer
   readonly #driver?: RuntimeDriver
   readonly #drivers: Partial<Record<WorkerRuntimeKind, RuntimeDriver>>
@@ -249,6 +256,7 @@ export class JobRunner {
     this.#config = options.config
     this.#jobManager = options.jobManager
     this.#reportTerminalJob = options.reportTerminalJob
+    this.#onJobEnded = options.onJobEnded
     this.#taskGraphSyncer = options.taskGraphSyncer
     this.#driver = options.driver
     this.#drivers = options.drivers ?? {}
@@ -477,7 +485,11 @@ export class JobRunner {
     } catch {
       /* the task graph is advisory; never block the report on it */
     }
-    await this.#reportTerminalJob(terminal)
+    if (this.#onJobEnded !== undefined) {
+      await this.#onJobEnded(terminal)
+    } else {
+      await this.#reportTerminalJob(terminal)
+    }
     return terminal
   }
 

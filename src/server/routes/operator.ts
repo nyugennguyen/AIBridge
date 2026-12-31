@@ -17,8 +17,7 @@ import { effectiveRuntimeKind } from "../../config/schemas.js"
 import type { JobRecord } from "../../jobs/types.js"
 import { authorizeOperatorRequest } from "../../security/operator-auth.js"
 import { activeJobRunner, type AppDependencies } from "../app.js"
-import { atCapacityBody, launchClaudeJob, terminalReporter } from "./claude-dispatch.js"
-import { dispatchOpencodeJob, settleFailedDispatch } from "./opencode-dispatch.js"
+import { atCapacityBody, launchRunnerJob, terminalReporter } from "./claude-dispatch.js"
 
 const rejectBodySchema = z
   .object({ reason: z.string().trim().min(1).max(500).optional() })
@@ -89,25 +88,19 @@ export function registerOperatorRoutes(app: FastifyInstance, dependencies: AppDe
         await report(expired)
         return reply.code(409).send({ error: "The approval window for this job has expired", code: "approval_expired" })
       }
-      // Runtime checks come BEFORE the decision is recorded: a full node or an
-      // unhealthy OpenCode server leaves the job awaiting approval, so the
-      // operator can simply retry.
+      // Runtime checks come BEFORE the decision is recorded: a full node
+      // leaves the job awaiting approval, so the operator can simply retry.
       const effectiveRuntime = effectiveRuntimeKind(dependencies.config, job.trigger.project_dir)
       const runner = activeJobRunner(dependencies)
-      const useRunner =
-        effectiveRuntime === "claude" ||
-        effectiveRuntime === "codex" ||
-        (effectiveRuntime === "opencode" && runner?.supportsRuntime?.("opencode") === true)
-      if (useRunner) {
-        if (runner === undefined || (runner.supportsRuntime !== undefined && !runner.supportsRuntime(effectiveRuntime))) {
-          const message =
-            effectiveRuntime === "claude"
-              ? "Claude Code runtime is not available"
-              : `${effectiveRuntime} runtime is not available`
-          return reply.code(503).send({ error: message, code: "runtime_unavailable" })
-        }
-        if (runner.hasCapacity?.() === false) return reply.code(429).send(atCapacityBody(dependencies))
-      } else if (!(await dependencies.opencodeClient.health())) {
+      if (runner === undefined || (runner.supportsRuntime !== undefined && !runner.supportsRuntime(effectiveRuntime))) {
+        const message =
+          effectiveRuntime === "claude"
+            ? "Claude Code runtime is not available"
+            : `${effectiveRuntime} runtime is not available`
+        return reply.code(503).send({ error: message, code: "runtime_unavailable" })
+      }
+      if (runner.hasCapacity?.() === false) return reply.code(429).send(atCapacityBody(dependencies))
+      if (effectiveRuntime === "opencode" && !(await dependencies.opencodeClient.health())) {
         return reply.code(503).send({ error: "OpenCode server unhealthy", code: "runtime_unavailable" })
       }
 
@@ -123,44 +116,23 @@ export function registerOperatorRoutes(app: FastifyInstance, dependencies: AppDe
         at: decidedAt,
       })
       const approved = await dependencies.jobManager.approve(jobId, decidedAt)
-      if (!useRunner) return await launchApprovedOpencodeJob(approved, reply)
-      const launched = await launchClaudeJob(approved, dependencies, { reportFailure: true })
+      const launched = await launchRunnerJob(approved, dependencies, { reportFailure: true })
       if (!launched.ok) return reply.code(launched.statusCode).send(launched.body)
       return reply.code(200).send({
         job_id: jobId,
         status: launched.launch.job.status,
-        ...(launched.launch.runtimeSessionId !== undefined ? { runtime_session_id: launched.launch.runtimeSessionId } : {}),
+        ...(launched.launch.runtimeSessionId !== undefined
+          ? {
+              runtime_session_id: launched.launch.runtimeSessionId,
+              ...(effectiveRuntime === "opencode" ? { opencode_session_id: launched.launch.runtimeSessionId } : {}),
+            }
+          : {}),
         ...(approved.checkout !== undefined ? { sha: approved.checkout.sha } : {}),
       })
     } finally {
       deciding.delete(jobId)
     }
   })
-
-  /**
-   * Starts an approved OpenCode job, or holds it `blocked` on unfinished
-   * dependencies. A failure fails the job and delivers its report: the
-   * original caller is waiting for a callback, not for this response.
-   */
-  const launchApprovedOpencodeJob = async (approved: JobRecord, reply: FastifyReply): Promise<FastifyReply> => {
-    try {
-      const dispatched = await dispatchOpencodeJob(approved, dependencies)
-      if (!dispatched.ok) {
-        // Fails and reports the job at most once, or leaves it to its owner.
-        await settleFailedDispatch(approved, dispatched, dependencies)
-        return reply.code(dispatched.statusCode).send(dispatched.body)
-      }
-      return reply.code(200).send({
-        job_id: approved.id,
-        status: dispatched.job.status,
-        ...(dispatched.sessionId !== undefined ? { opencode_session_id: dispatched.sessionId } : {}),
-      })
-    } catch (error) {
-      const body = { error: error instanceof Error ? error.message : "OpenCode launch failed" }
-      await settleFailedDispatch(approved, { body }, dependencies)
-      return reply.code(500).send({ error: (await dependencies.jobManager.getJob(approved.id).catch(() => undefined))?.error ?? body.error })
-    }
-  }
 
   app.post<{ Params: { id: string } }>("/jobs/:id/reject", async (request, reply) => {
     const refused = guard(request, reply)

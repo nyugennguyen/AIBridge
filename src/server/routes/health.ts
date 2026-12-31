@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify"
 import type { AppDependencies } from "../app.js"
 import { resolveAcceptJobs } from "../../config/schemas.js"
 import type { BridgeConfig } from "../../config/types.js"
+import type { InstalledRuntimeSummary } from "../../runtime/discovery.js"
 
 /**
  * The work this node ACCEPTS, flattened out of `security.allowed_sources`.
@@ -42,6 +43,8 @@ export interface HealthResponse {
   readonly runtime?: "claude" | "codex"
   readonly agent_id: string
   readonly capabilities: readonly string[]
+  /** Local runtime CLIs discovered on this node. Present only when supplied on dependencies. */
+  readonly installed_runtimes?: InstalledRuntimeSummary[]
 }
 
 export function registerHealthRoute(app: FastifyInstance, dependencies: AppDependencies): void {
@@ -101,12 +104,15 @@ export function registerHealthRoute(app: FastifyInstance, dependencies: AppDepen
   // names: discovery answers "what will you accept from me", not "what is
   // configured".
   app.get("/health", async (): Promise<HealthResponse> => {
+    const installedRuntimes = dependencies.installedRuntimes
+    const withRuntimes = installedRuntimes !== undefined ? { installed_runtimes: installedRuntimes } : {}
     if (!resolveAcceptJobs(dependencies.config)) {
       return {
         ok: true,
         accept_jobs: false,
         agent_id: dependencies.config.agent_id,
         capabilities: [],
+        ...withRuntimes,
       }
     }
     const kind = dependencies.config.runtime?.kind
@@ -117,6 +123,7 @@ export function registerHealthRoute(app: FastifyInstance, dependencies: AppDepen
         runtime: kind,
         agent_id: dependencies.config.agent_id,
         capabilities: acceptedCapabilities(dependencies.config),
+        ...withRuntimes,
       }
     }
     return {
@@ -125,6 +132,7 @@ export function registerHealthRoute(app: FastifyInstance, dependencies: AppDepen
       opencode: await dependencies.opencodeClient.health(),
       agent_id: dependencies.config.agent_id,
       capabilities: acceptedCapabilities(dependencies.config),
+      ...withRuntimes,
     }
   })
 }

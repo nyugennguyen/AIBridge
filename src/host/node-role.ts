@@ -2,7 +2,7 @@
  * Node role and worker runtime: what this machine does on the mesh.
  *
  * - `worker`       receives jobs and runs them with a local agent runtime
- *                  (`opencode` or `claude`). The released behaviour.
+ *                  (`opencode`, `claude`, or `codex`). The released behaviour.
  * - `orchestrator` dispatches work from Claude Code or Antigravity; it runs no
  *                  runtime of its own, so it needs neither opencode nor a supervisor unit.
  * - `both`         the union of the two.
@@ -16,7 +16,7 @@
 export const NODE_ROLES = ["worker", "orchestrator", "both"] as const
 export type NodeRole = (typeof NODE_ROLES)[number]
 
-export const RUNTIME_KINDS = ["opencode", "claude"] as const
+export const RUNTIME_KINDS = ["opencode", "claude", "codex"] as const
 export type RuntimeKind = (typeof RUNTIME_KINDS)[number]
 
 export const DEFAULT_NODE_ROLE: NodeRole = "worker"
@@ -81,9 +81,11 @@ export function nodeRoleFromConfig(config: Record<string, unknown> | null | unde
  *
  * worker + opencode → opencode, tailscale
  * worker + claude   → claude, tailscale
+ * worker + codex    → codex, tailscale
  * orchestrator      → claude|agy, tailscale
  * both + claude     → claude, tailscale
  * both + opencode   → opencode, claude|agy, tailscale
+ * both + codex      → codex, claude|agy, tailscale
  */
 export function prereqsFor(role: NodeRole, runtime: RuntimeKind | null): readonly string[] {
   const effectiveRuntime = runtime ?? DEFAULT_RUNTIME_KIND

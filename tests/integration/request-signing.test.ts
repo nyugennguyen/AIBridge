@@ -17,6 +17,8 @@ import { NodeKeyPair, publicNodeKeyOf } from "../../src/mesh/identity/node-key.j
 import { FilePeerStore } from "../../src/pairing/peer-store.js"
 import { signedRequestHeaders } from "../../src/pairing/signer.js"
 import { createRequestIdentityGuard, requireIdentityGuard } from "../../src/pairing/verifier.js"
+import { JobRunner } from "../../src/runtime/job-runner.js"
+import { createOpencodeDriver } from "../../src/runtime/opencode-driver.js"
 import { createApp } from "../../src/server/app.js"
 import { FakeOpencodeClient, FakeTaskGraphSyncer, testConfig, validTrigger } from "./fixtures.js"
 
@@ -28,14 +30,25 @@ async function signingApp(mode: RequestSigningMode, options: { authMode?: "beare
   config.security.request_signing = mode
   if (options.authMode !== undefined) config.security.auth_mode = options.authMode
   const peers = new FilePeerStore(stateDir)
+  const jobManager = new JobManager(new JsonFileJobStore(await mkdtemp(join(tmpdir(), "aibr-signing-jobs-"))))
+  const opencodeClient = new FakeOpencodeClient()
+  const taskGraphSyncer = new FakeTaskGraphSyncer()
+  const jobRunner = new JobRunner({
+    config,
+    jobManager,
+    taskGraphSyncer,
+    drivers: { opencode: createOpencodeDriver({ client: opencodeClient, pollIntervalMs: 10 }) },
+    reportTerminalJob: async () => undefined,
+  })
   const app = createApp({
     config,
     bearerToken: options.authMode === "none" ? null : "secret",
-    jobManager: new JobManager(new JsonFileJobStore(await mkdtemp(join(tmpdir(), "aibr-signing-jobs-")))),
-    opencodeClient: new FakeOpencodeClient(),
+    jobManager,
+    opencodeClient,
     callbackReporter: new CallbackReporter({ attempts: 1, baseDelayMs: 1, fetcher: async () => new Response(null, { status: 200 }) }),
     monitorSession: async () => undefined,
-    taskGraphSyncer: new FakeTaskGraphSyncer(),
+    taskGraphSyncer,
+    jobRunner,
     requestIdentity: createRequestIdentityGuard({ mode, peers }),
   })
   const devKey = NodeKeyPair.generate()

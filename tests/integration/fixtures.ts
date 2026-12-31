@@ -1,15 +1,21 @@
 import { mkdtemp } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
+import { effectiveRuntimeKind } from "../../src/config/schemas.js"
 import type { BridgeConfig } from "../../src/config/types.js"
 import type { OpencodeClient, OpencodeEvent, PermissionDecision, SessionStatus } from "../../src/opencode/types.js"
 import type { TaskEntry, TaskGraphSyncer } from "../../src/tasks/types.js"
 import type { JobRecord, JobStatus } from "../../src/jobs/types.js"
 import type { JobStore } from "../../src/jobs/store.js"
 import { CallbackReporter } from "../../src/callback/reporter.js"
+import { finishEndedJob } from "../../src/jobs/dependents.js"
 import { JobManager } from "../../src/jobs/manager.js"
+import { createTerminalJobReporter } from "../../src/jobs/report.js"
 import { JsonFileJobStore } from "../../src/jobs/store.js"
+import { JobRunner } from "../../src/runtime/job-runner.js"
+import { createOpencodeDriver } from "../../src/runtime/opencode-driver.js"
 import { createApp, type AppDependencies } from "../../src/server/app.js"
+import { launchRunnerJob } from "../../src/server/routes/claude-dispatch.js"
 
 export class InMemoryJobStore implements JobStore {
   private readonly jobs = new Map<string, JobRecord>()
@@ -43,6 +49,10 @@ export function testConfig(): BridgeConfig {
       allowed_sources: [{ source_agent_id: "dev-main", capabilities: ["testing"], requires_plan_approval: ["deployment"] }],
     },
     permissions: { default_response: "reject", allow_tools: ["read"], require_plan_approval_for_tools: ["bash"] },
+    capability_profiles: {
+      testing: { requires_approval: false, opencode: {} },
+      deployment: { requires_approval: false, opencode: {} },
+    },
     projects: [{ id: "app", path: "/srv/apps/app", capabilities: ["testing"] }],
     agents: [{ id: "dev-main", url: "http://dev-main.tailnet:8787", capabilities: ["development"] }],
     timeouts: { default_job_seconds: 60, callback_retry_attempts: 1 },
@@ -148,23 +158,68 @@ export interface BuildTestAppOverrides {
 
 export async function buildTestApp(overrides: BuildTestAppOverrides = {}) {
   const config = overrides.config ?? testConfig()
+  const bearerToken = overrides.bearerToken ?? "secret"
   const opencode = overrides.opencodeClient ?? new FakeOpencodeClient()
   const taskGraphSyncer = overrides.taskGraphSyncer ?? new FakeTaskGraphSyncer()
   const jobManager = overrides.jobManager ?? new JobManager(new JsonFileJobStore(await mkdtemp(join(tmpdir(), "aibridge-integration-"))))
+  const callbackReporter = new CallbackReporter({ attempts: 1, baseDelayMs: 1, fetcher: async () => new Response(null, { status: 200 }) })
+  const reportTerminalJob =
+    overrides.reportTerminalJob ??
+    createTerminalJobReporter({ jobManager, callbackReporter, agentId: config.agent_id, bearerToken })
+
+  let jobRunner = overrides.jobRunner
+  if (jobRunner === undefined && overrides.claudeJobRunner === undefined && config.runtime.kind === "opencode") {
+    let runnerRef: JobRunner | undefined
+    const depsBase = {
+      config,
+      bearerToken,
+      jobManager,
+      opencodeClient: opencode,
+      taskGraphSyncer,
+      callbackReporter,
+      reportTerminalJob,
+    }
+    const runner = new JobRunner({
+      config,
+      jobManager,
+      taskGraphSyncer,
+      reportTerminalJob,
+      ...(jobManager.eventLog !== undefined ? { events: jobManager.eventLog } : {}),
+      drivers: { opencode: createOpencodeDriver({ client: opencode, pollIntervalMs: 10 }) },
+      resolveRuntime: (job) => effectiveRuntimeKind(config, job.trigger.project_dir),
+      onJobEnded: async (terminal) => {
+        await finishEndedJob(terminal, {
+          jobManager,
+          reportTerminalJob,
+          syncFailedTask: (failed) => taskGraphSyncer.syncJobToTask(failed.trigger.task_id ?? `#${failed.id}`, "failed"),
+          launch: async (unblocked) => {
+            await launchRunnerJob(
+              unblocked,
+              { ...depsBase, ...(runnerRef !== undefined ? { jobRunner: runnerRef } : {}) },
+              { reportFailure: true },
+            )
+          },
+        })
+      },
+    })
+    runnerRef = runner
+    jobRunner = runner
+  }
+
   const app = createApp({
     config,
-    bearerToken: overrides.bearerToken ?? "secret",
+    bearerToken,
     operatorToken: overrides.operatorToken ?? null,
     jobManager,
     opencodeClient: opencode,
-    callbackReporter: new CallbackReporter({ attempts: 1, baseDelayMs: 1, fetcher: async () => new Response(null, { status: 200 }) }),
+    callbackReporter,
     monitorSession: async () => undefined,
     taskGraphSyncer,
     ...(overrides.claudeJobRunner === undefined ? {} : { claudeJobRunner: overrides.claudeJobRunner }),
-    ...(overrides.jobRunner === undefined ? {} : { jobRunner: overrides.jobRunner }),
+    ...(jobRunner === undefined ? {} : { jobRunner }),
     ...(overrides.repoWorkspaces === undefined ? {} : { repoWorkspaces: overrides.repoWorkspaces }),
     ...(overrides.approvalLedger === undefined ? {} : { approvalLedger: overrides.approvalLedger }),
-    ...(overrides.reportTerminalJob === undefined ? {} : { reportTerminalJob: overrides.reportTerminalJob }),
+    ...(overrides.reportTerminalJob === undefined ? {} : { reportTerminalJob }),
     ...(overrides.profileName === undefined ? {} : { profileName: overrides.profileName }),
     ...(overrides.localAddresses === undefined ? {} : { localAddresses: overrides.localAddresses }),
   })

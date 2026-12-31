@@ -1,18 +1,19 @@
 import { join } from "node:path"
-import { effectiveRuntimeKind, resolveAcceptJobs } from "./config/schemas.js"
+import { resolveAcceptJobs } from "./config/schemas.js"
 import { createRuntime, type RuntimeOptions } from "./ingress/runtime.js"
 import { FileApprovalLedger } from "./jobs/approval-ledger.js"
 import { FileDispatchLedger } from "./jobs/dispatch-ledger.js"
+import { DEFAULT_WORKER_LOST_SECONDS, startWorkerLostWatchdog } from "./jobs/worker-lost-watchdog.js"
+import { createProjectMemoryRepository } from "./memory/handoff-writer.js"
 import { assertOrchestratorBindSafe } from "./security/bind-policy.js"
 import { createApp, type AppDependencies } from "./server/app.js"
 import type { FastifyInstance } from "fastify"
 import { ShadowIngressMirror } from "./server/shadow.js"
 import type { BridgeConfig } from "./config/types.js"
 import type { JobManager } from "./jobs/manager.js"
-import { reconcileJobsAfterRestart, relaunchJobs, startPeriodicSweep, type RestartReconcileResult } from "./jobs/reconcile.js"
-import { relaunchClaudeJob } from "./server/routes/claude-dispatch.js"
+import { reconcileJobsAfterRestart, startPeriodicSweep, type RestartReconcileResult } from "./jobs/reconcile.js"
+import { relaunchRunnerJobs } from "./server/routes/claude-dispatch.js"
 import { acquireStateLock } from "./host/state-lock.js"
-import { relaunchOpencodeJobs } from "./server/routes/opencode-dispatch.js"
 import { FilePeerStore } from "./pairing/peer-store.js"
 import { createRequestIdentityGuard } from "./pairing/verifier.js"
 import { createPairingAcceptor } from "./pairing/service.js"
@@ -75,6 +76,8 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
   let shadowMirror: ShadowIngressMirror | undefined
   let ingressMode: "engine" | "router"
   let appDependencies: AppDependencies
+  const dispatchLedger = new FileDispatchLedger(options.stateDir)
+  const memoryRepository = createProjectMemoryRepository(options.stateDir)
   try {
     assertOrchestratorBindSafe(runtime.config)
 
@@ -131,7 +134,9 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
       ...(runtime.repoWorkspaces ? { repoWorkspaces: runtime.repoWorkspaces } : {}),
       // Approval requests, operator decisions and kill-switch use (ADR 0013).
       approvalLedger: new FileApprovalLedger(join(options.stateDir, "approvals.jsonl")),
-      dispatchLedger: new FileDispatchLedger(options.stateDir),
+      dispatchLedger,
+      memoryRepository,
+      installedRuntimes: runtime.installedRuntimes,
       reportTerminalJob: runtime.reportTerminalJob,
       ...(options.profileName !== undefined ? { profileName: options.profileName } : {}),
       ...(options.log !== undefined ? { log: options.log } : {}),
@@ -183,21 +188,8 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
     }
     // Awaited: every cleared job is launched (or failed and reported) before
     // the bridge serves, so a new trigger never races a relaunch for a slot.
-    const runnerRelaunch: typeof reconciled.relaunch = []
-    const opencodeRelaunch: typeof reconciled.relaunch = []
-    for (const job of reconciled.relaunch) {
-      const effective = effectiveRuntimeKind(runtime.config, job.trigger.project_dir)
-      if (effective === "claude" || effective === "codex") {
-        runnerRelaunch.push(job)
-      } else {
-        opencodeRelaunch.push(job)
-      }
-    }
-    if (runnerRelaunch.length > 0) {
-      await relaunchJobs(runnerRelaunch, (job) => relaunchClaudeJob(job, appDependencies))
-    }
-    if (opencodeRelaunch.length > 0) {
-      await relaunchOpencodeJobs(opencodeRelaunch, { ...appDependencies, reportTerminalJob: runtime.reportTerminalJob })
+    if (reconciled.relaunch.length > 0) {
+      await relaunchRunnerJobs(reconciled.relaunch, { ...appDependencies, reportTerminalJob: runtime.reportTerminalJob })
     }
     restartReconcile = reconciled
 
@@ -214,6 +206,15 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
       void runtime.reportTerminalJob(job)
     }
   }
+  const stopWatchdog = startWorkerLostWatchdog({
+    ledger: dispatchLedger,
+    thresholdMs: (runtime.config.timeouts.worker_lost_seconds ?? DEFAULT_WORKER_LOST_SECONDS) * 1000,
+    ...(options.log !== undefined ? { logger: options.log } : {}),
+  })
+  app.addHook("onClose", async () => {
+    stopWatchdog()
+  })
+
   for (const job of callbackRetries) {
     void runtime.reportTerminalJob(job)
   }

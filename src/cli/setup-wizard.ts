@@ -856,14 +856,16 @@ async function chooseRuntime(io: WizardIo, current: RuntimeKind | null): Promise
       return false
     }
   }
-  const installed = {
+  const installed: Record<RuntimeKind, boolean> = {
     opencode: await has("opencode"),
     claude: await has("claude"),
+    codex: await has("codex"),
   }
 
   if (current !== null && installed[current]) return current
-  if (installed.opencode !== installed.claude) {
-    const detected: RuntimeKind = installed.opencode ? "opencode" : "claude"
+  const found = (Object.keys(installed) as RuntimeKind[]).filter((k) => installed[k])
+  if (found.length === 1) {
+    const detected = found[0]!
     io.write(`Runtime: ${detected} (the only one found on PATH).\n`)
     return detected
   }
@@ -871,12 +873,12 @@ async function chooseRuntime(io: WizardIo, current: RuntimeKind | null): Promise
   const fallback = current ?? DEFAULT_RUNTIME_KIND
   for (;;) {
     const raw = await io.prompter.promptInput(
-      `Agent runtime for jobs on this node — opencode or claude [${fallback}]:`,
+      `Agent runtime for jobs on this node — opencode, claude, or codex [${fallback}]:`,
     )
     if (raw.trim() === "") return fallback
     const kind = parseRuntimeKind(raw)
     if (kind !== null) return kind
-    io.write(`"${raw.trim()}" is not a runtime. Type opencode or claude.\n`)
+    io.write(`"${raw.trim()}" is not a runtime. Type opencode, claude, or codex.\n`)
   }
 }
 

@@ -221,4 +221,178 @@ describe("FileDispatchLedger", () => {
     expect(await mcpLedger.markRead("j1")).toBe(true)
     expect((await serveLedger.get("j1"))?.read).toBe(true)
   })
+
+  it("rejects negative seq, blocks seq=0 poll fallback after pushed events, and clears stale error", async () => {
+    const dir = makeStateDir()
+    const ledger = new FileDispatchLedger(dir)
+    await ledger.recordDispatch({ job_id: "j1", peer: "w1", status: "accepted", at: "2026-12-26T10:00:00.000Z" })
+
+    const neg = await ledger.applyEvent({ job_id: "j1", seq: -1, status: "running" })
+    expect(neg.applied).toBe(false)
+    expect(neg.entry?.last_status).toBe("accepted")
+
+    // seq=0 poll fallback allowed before any pushed event.
+    const poll1 = await ledger.applyEvent({
+      job_id: "j1",
+      seq: 0,
+      status: "blocked",
+      error: "waiting token=sk-1234567890abcdefghijklmnop " + "x".repeat(2500),
+      approve_hint: "aibr approve j1 " + "y".repeat(600),
+      summary: "summary token=sk-1234567890abcdefghijklmnop " + "z".repeat(4500),
+      occurred_at: "2026-12-26T10:00:30.000Z",
+    })
+    expect(poll1.applied).toBe(true)
+    expect(poll1.entry?.error).not.toContain("sk-1234567890abcdefghijklmnop")
+    expect(poll1.entry?.error?.length).toBeLessThanOrEqual(2000)
+    expect(poll1.entry?.approve_hint?.length).toBeLessThanOrEqual(512)
+    expect(poll1.entry?.last_event_summary).not.toContain("sk-1234567890abcdefghijklmnop")
+    expect(poll1.entry?.last_event_summary?.length).toBeLessThanOrEqual(4096)
+
+    // Pushed event clears stale error when transitioning to non-error status.
+    const running = await ledger.applyEvent({ job_id: "j1", seq: 1, status: "running", occurred_at: "2026-12-26T10:01:00.000Z" })
+    expect(running.applied).toBe(true)
+    expect(running.entry?.error).toBeUndefined()
+    expect(running.entry?.last_event_seq).toBe(1)
+
+    // Once last_event_seq > 0, seq=0 poll fallback is rejected.
+    const poll2 = await ledger.applyEvent({ job_id: "j1", seq: 0, status: "completed", occurred_at: "2026-12-26T10:02:00.000Z" })
+    expect(poll2.applied).toBe(false)
+    expect(poll2.entry?.last_status).toBe("running")
+  })
+
+  it("enforces terminal non-regression ('end once') while allowing same-terminal handoff attachment", async () => {
+    const dir = makeStateDir()
+    const ledger = new FileDispatchLedger(dir)
+    await ledger.recordDispatch({ job_id: "j1", peer: "w1", status: "running", at: "2026-12-26T10:00:00.000Z" })
+    const done = await ledger.applyEvent({ job_id: "j1", seq: 2, status: "completed", occurred_at: "2026-12-26T10:01:00.000Z" })
+    expect(done.applied).toBe(true)
+    await ledger.markRead("j1")
+
+    // Terminal -> non-terminal rejected.
+    const toRun = await ledger.applyEvent({ job_id: "j1", seq: 3, status: "running" })
+    expect(toRun.applied).toBe(false)
+    expect(toRun.entry?.last_status).toBe("completed")
+    expect(toRun.entry?.last_event_seq).toBe(2)
+
+    // Terminal -> different terminal rejected.
+    const toFail = await ledger.applyEvent({ job_id: "j1", seq: 4, status: "failed", error: "late error" })
+    expect(toFail.applied).toBe(false)
+    expect(toFail.entry?.last_status).toBe("completed")
+    expect(toFail.entry?.error).toBeUndefined()
+    expect(toFail.entry?.read).toBe(true)
+
+    // Handoff with different status rejected.
+    const badHandoff = await ledger.applyEvent({
+      job_id: "j1",
+      seq: 5,
+      kind: "handoff",
+      status: "failed",
+      handoff: { summary: "wrong status", outcome: "failed" },
+    })
+    expect(badHandoff.applied).toBe(false)
+
+    // Handoff with same terminal status and higher seq attaches redacted handoff without flipping read.
+    const goodHandoff = await ledger.applyEvent({
+      job_id: "j1",
+      seq: 5,
+      kind: "handoff",
+      status: "completed",
+      occurred_at: "2026-12-26T10:02:00.000Z",
+      handoff: {
+        summary: "done token=sk-1234567890abcdefghijklmnop",
+        outcome: "completed",
+        sha: "0123456789abcdef0123456789abcdef01234567",
+        findings_count: 2,
+        artifacts: [{ type: "log", path: "out.log" }],
+      },
+    })
+    expect(goodHandoff.applied).toBe(true)
+    expect(goodHandoff.entry?.last_event_seq).toBe(5)
+    expect(goodHandoff.entry?.read).toBe(true)
+    expect(goodHandoff.entry?.last_handoff?.summary).not.toContain("sk-1234567890abcdefghijklmnop")
+    expect(goodHandoff.entry?.last_handoff?.findings_count).toBe(2)
+
+    // Duplicate handoff seq rejected.
+    const dupHandoff = await ledger.applyEvent({
+      job_id: "j1",
+      seq: 5,
+      kind: "handoff",
+      status: "completed",
+      handoff: { summary: "dup", outcome: "completed" },
+    })
+    expect(dupHandoff.applied).toBe(false)
+  })
+
+  it("handles applyReport after pushed terminal event, idempotent duplicates, and terminal conflict", async () => {
+    const dir = makeStateDir()
+    const ledger = new FileDispatchLedger(dir)
+    const baseReport = {
+      job_id: "j1",
+      peer: "w1",
+      status: "completed" as const,
+      summary: "all green token=sk-1234567890abcdefghijklmnop",
+      findings: [],
+      artifacts: [],
+      started_at: "2026-12-26T10:00:00.000Z",
+      completed_at: "2026-12-26T10:01:00.000Z",
+    }
+
+    // Worker pushes terminal event first, then sends /report -> must attach last_report and set read=false.
+    await ledger.recordDispatch({ job_id: "j1", peer: "w1", status: "running", at: "2026-12-26T10:00:00.000Z" })
+    await ledger.applyEvent({ job_id: "j1", seq: 2, status: "completed", occurred_at: "2026-12-26T10:00:50.000Z" })
+    await ledger.markRead("j1")
+
+    const attached = await ledger.applyReport(baseReport)
+    expect(attached.last_status).toBe("completed")
+    expect(attached.last_report?.summary).not.toContain("sk-1234567890abcdefghijklmnop")
+    expect(attached.read).toBe(false)
+
+    // Duplicate report with same status and same redacted summary preserves read=true.
+    await ledger.markRead("j1")
+    const dup = await ledger.applyReport(baseReport)
+    expect(dup.read).toBe(true)
+
+    // Conflicting terminal report preserves original last_status and last_report.
+    const conflict = await ledger.applyReport({ ...baseReport, status: "failed", summary: "late failure" })
+    expect(conflict.last_status).toBe("completed")
+    expect(conflict.last_report?.status).toBe("completed")
+    expect(conflict.read).toBe(true)
+
+    // worker_lost entry with no last_report keeps worker_lost status when late report arrives.
+    await ledger.recordDispatch({ job_id: "j2", peer: "w1", status: "running", at: "2026-12-26T10:00:00.000Z" })
+    await ledger.markWorkerLostTransition("j2", "2026-12-26T10:10:00.000Z")
+    const lateReport = await ledger.applyReport({ ...baseReport, job_id: "j2" })
+    expect(lateReport.last_status).toBe("worker_lost")
+    expect(lateReport.last_report?.status).toBe("completed")
+  })
+
+  it("markWorkerLostTransition only transitions accepted, session_created, and running", async () => {
+    const dir = makeStateDir()
+    const ledger = new FileDispatchLedger(dir)
+    const eligible = ["accepted", "session_created", "running"] as const
+    const ineligible = ["received", "awaiting_approval", "blocked", "reporting", "completed", "failed", "timed_out", "callback_failed", "worker_lost", "unknown"] as const
+
+    for (const status of eligible) {
+      await ledger.recordDispatch({ job_id: `e_${status}`, peer: "w1", status, at: "2026-12-26T10:00:00.000Z" })
+      await ledger.markRead(`e_${status}`)
+      const res = await ledger.markWorkerLostTransition(`e_${status}`, "2026-12-26T10:10:00.000Z")
+      expect(res.transitioned).toBe(true)
+      expect(res.entry?.last_status).toBe("worker_lost")
+      expect(res.entry?.error).toBe("worker lost")
+      expect(res.entry?.read).toBe(false)
+
+      // Calling a second time is a no-op.
+      const second = await ledger.markWorkerLostTransition(`e_${status}`, "2026-12-26T10:11:00.000Z")
+      expect(second.transitioned).toBe(false)
+    }
+
+    for (const status of ineligible) {
+      await ledger.recordDispatch({ job_id: `i_${status}`, peer: "w1", status, at: "2026-12-26T10:00:00.000Z" })
+      const res = await ledger.markWorkerLostTransition(`i_${status}`, "2026-12-26T10:10:00.000Z")
+      expect(res.transitioned).toBe(false)
+      expect(res.entry?.last_status).toBe(status)
+    }
+
+    expect(await ledger.markWorkerLostTransition("missing")).toEqual({ transitioned: false })
+  })
 })

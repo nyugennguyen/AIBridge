@@ -32,7 +32,8 @@ describe("node role", () => {
     expect(parseNodeRole(42)).toBeNull()
     expect(parseRuntimeKind("claude-code")).toBe("claude")
     expect(parseRuntimeKind("OpenCode")).toBe("opencode")
-    expect(parseRuntimeKind("codex")).toBeNull()
+    expect(parseRuntimeKind("codex")).toBe("codex")
+    expect(parseRuntimeKind("unknown-rt")).toBeNull()
   })
 
   it("nodeRoleFromConfig reads old profiles as worker + opencode", () => {

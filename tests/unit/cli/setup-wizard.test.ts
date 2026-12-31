@@ -128,6 +128,7 @@ function makeFakeProcessRunner(params?: {
   tmux?: boolean
   opencode?: boolean
   claude?: boolean
+  codex?: boolean
   agy?: boolean
   tailscale?: boolean
   tailscaleIp?: string
@@ -140,6 +141,7 @@ function makeFakeProcessRunner(params?: {
   // Absent by default, so the runtime is auto-detected as opencode and the
   // runtime question is not asked: the queues below stay about what they test.
   const claude = params?.claude ?? false
+  const codex = params?.codex ?? false
   const agy = params?.agy ?? false
   const tailscale = params?.tailscale ?? true
   const tsIp = params?.tailscaleIp ?? "100.64.0.1"
@@ -152,6 +154,7 @@ function makeFakeProcessRunner(params?: {
       if (cmd === "which tmux") return { exitCode: tmux ? 0 : 1, stdout: "", stderr: "" }
       if (cmd === "which opencode") return { exitCode: opencode ? 0 : 1, stdout: "", stderr: "" }
       if (cmd === "which claude") return { exitCode: claude ? 0 : 1, stdout: "", stderr: "" }
+      if (cmd === "which codex") return { exitCode: codex ? 0 : 1, stdout: "", stderr: "" }
       if (cmd === "which agy") return { exitCode: agy ? 0 : 1, stdout: "", stderr: "" }
       if (cmd === "which tailscale") return { exitCode: tailscale ? 0 : 1, stdout: "", stderr: "" }
       if (argv[0] === "git" && argv.includes("--show-toplevel")) {
@@ -781,7 +784,7 @@ describe("node role and runtime", () => {
       { processRunner: makeFakeProcessRunner({ claude: true }) },
     )
 
-    expect(prompter.inputs[2]).toBe("Agent runtime for jobs on this node — opencode or claude [opencode]:")
+    expect(prompter.inputs[2]).toBe("Agent runtime for jobs on this node — opencode, claude, or codex [opencode]:")
     expect(fileOps.writtenConfigs[CONFIG("w")]?.runtime).toEqual({ kind: "claude" })
   })
 

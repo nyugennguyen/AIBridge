@@ -21,7 +21,7 @@
 import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { loadConfig } from "../config/loader.js"
-import { effectiveRuntimeKind } from "../config/schemas.js"
+import { effectiveRuntimeKind, resolveAcceptJobs } from "../config/schemas.js"
 import type { BridgeConfig } from "../config/types.js"
 import type { JobRecord } from "../jobs/types.js"
 import { JobManager } from "../jobs/manager.js"
@@ -44,6 +44,8 @@ import { ClaudeJobRunner, type ClaudeJobRunnerOptions } from "../runtime/claude-
 import { buildClaudeLaunchProfile, createClaudeDriver } from "../runtime/claude-driver.js"
 import { createCodexDriver } from "../runtime/codex-driver.js"
 import { createOpencodeDriver } from "../runtime/opencode-driver.js"
+import { discoverInstalledRuntimes, type InstalledRuntimeSummary } from "../runtime/discovery.js"
+import { launchRunnerJob } from "../server/routes/claude-dispatch.js"
 import type { CodexRuntimeAdapterOptions } from "../runtime/codex-adapter.js"
 import type { RuntimeDriver, WorkerRuntimeKind } from "../runtime/driver.js"
 import { JobRunner, toOpaqueId } from "../runtime/job-runner.js"
@@ -113,6 +115,10 @@ export interface RuntimeOptions {
     readonly codexAdapterOptions?: Omit<CodexRuntimeAdapterOptions, "nodeId" | "installationId" | "projects" | "launchProfile">
     /** Worktree manager override (tests inject one over a fake git runner). */
     readonly repoWorkspaces?: RepoWorkspaceManager
+    /** Cached local runtime CLI summaries override (avoids spawning probes in tests). */
+    readonly installedRuntimes?: InstalledRuntimeSummary[]
+    /** Runtime discovery probe override (tests inject a stub). */
+    readonly discoverRuntimes?: () => Promise<InstalledRuntimeSummary[]>
   }
 }
 
@@ -144,26 +150,33 @@ export interface Runtime {
   readonly processRegistry: FileRuntimeProcessRegistry
   /** What startup did with the runtime processes a previous bridge left running. */
   readonly orphanedProcesses: readonly OrphanOutcome[]
+  /** Local runtime CLI summaries probed once during `createRuntime`. */
+  readonly installedRuntimes: InstalledRuntimeSummary[]
 }
 
 export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
   const config = await loadConfig(options.configPath)
+  const acceptsJobs = resolveAcceptJobs(config)
 
-  // A Claude or Codex node never constructs (or contacts) an OpenCode client
-  // unless at least one project overrides runtime.kind to "opencode".
+  // Orchestrator nodes (`accept_jobs: false`) construct no runtime drivers,
+  // OpenCode client, or worktree manager. A Claude or Codex node never
+  // constructs (or contacts) an OpenCode client unless at least one project
+  // overrides runtime.kind to "opencode".
   const usesOpencode =
-    config.runtime.kind === "opencode" || config.projects.some((project) => project.runtime?.kind === "opencode")
-  const hasOpencodeProfiles = Object.values(config.capability_profiles ?? {}).some((profile) => profile.opencode !== undefined)
-  const needsWorkspaces =
-    config.runtime.kind === "claude" ||
-    config.runtime.kind === "codex" ||
-    config.projects.some((project) => project.runtime?.kind === "claude" || project.runtime?.kind === "codex") ||
-    (usesOpencode && hasOpencodeProfiles)
+    acceptsJobs &&
+    (config.runtime.kind === "opencode" || config.projects.some((project) => project.runtime?.kind === "opencode"))
   const usesClaude =
-    config.runtime.kind === "claude" || config.projects.some((project) => project.runtime?.kind === "claude")
+    acceptsJobs &&
+    (config.runtime.kind === "claude" || config.projects.some((project) => project.runtime?.kind === "claude"))
   const usesCodex =
-    config.runtime.kind === "codex" || config.projects.some((project) => project.runtime?.kind === "codex")
+    acceptsJobs &&
+    (config.runtime.kind === "codex" || config.projects.some((project) => project.runtime?.kind === "codex"))
+  const needsWorkspaces = usesClaude || usesCodex || usesOpencode
   const opencodeConfig = usesOpencode ? config.opencode : undefined
+  const installedRuntimes =
+    options.deps?.installedRuntimes ??
+    (await (options.deps?.discoverRuntimes ??
+      (() => discoverInstalledRuntimes({ nodeId: config.agent_id, env: options.environment })))())
   const opencodeClient: OpencodeClient =
     options.deps?.opencodeClient ??
     (opencodeConfig
@@ -269,7 +282,7 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
           })
         : undefined
 
-    const needsJobRunner = usesCodex || (usesOpencode && hasOpencodeProfiles)
+    const needsJobRunner = usesClaude || usesCodex || usesOpencode
     const jobRunner = needsJobRunner
       ? (() => {
           const nodeId = toOpaqueId(config.agent_id, "node")
@@ -285,7 +298,7 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
               },
             })
           }
-          if (usesOpencode && hasOpencodeProfiles) {
+          if (usesOpencode) {
             drivers.opencode = createOpencodeDriver({ client: opencodeClient })
           }
           if (usesClaude) {
@@ -308,11 +321,38 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
               },
             })
           }
-          return new JobRunner({
+          let runnerRef: JobRunner | undefined
+          const runner = new JobRunner({
             config,
             jobManager,
             taskGraphSyncer,
             reportTerminalJob,
+            onJobEnded: async (terminal) => {
+              await finishEndedJob(terminal, {
+                jobManager,
+                reportTerminalJob,
+                syncFailedTask: (failed) =>
+                  taskGraphSyncer.syncJobToTask(failed.trigger.task_id ?? `#${failed.id}`, "failed"),
+                launch: async (unblocked) => {
+                  await launchRunnerJob(
+                    unblocked,
+                    {
+                      config,
+                      bearerToken: options.bearerToken,
+                      jobManager,
+                      opencodeClient,
+                      taskGraphSyncer,
+                      callbackReporter,
+                      reportTerminalJob,
+                      ...(runnerRef !== undefined ? { jobRunner: runnerRef } : {}),
+                      ...(claudeJobRunner !== undefined ? { claudeJobRunner } : {}),
+                      ...(options.log !== undefined ? { log: options.log } : {}),
+                    },
+                    { reportFailure: true },
+                  )
+                },
+              })
+            },
             events: jobEvents,
             processTracker: processRegistry,
             drivers,
@@ -321,6 +361,8 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
             scriptEnv: options.environment,
             knownSecrets: runnerKnownSecrets,
           })
+          runnerRef = runner
+          return runner
         })()
       : undefined
 
@@ -406,6 +448,7 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
       isJobActive,
       processRegistry,
       orphanedProcesses,
+      installedRuntimes,
     }
   } catch (error) {
     eventStore.close()

@@ -43,6 +43,7 @@ import {
 import { decodePairingCode, encodePairingCode } from "./pairing-code.js"
 import { FilePeerStore, PAIRING_MESH } from "./peer-store.js"
 import { signedRequestHeaders } from "./signer.js"
+import { isTailscaleOrLoopbackHost } from "../security/bind-policy.js"
 
 export const ENROLL_PATH = "/enroll"
 const RESPONSE_SIGNATURE_DOMAIN = "aibridge.pairing.response.v1"
@@ -211,6 +212,11 @@ export function createPairingAcceptor(options: PairingAcceptorOptions): PairingA
       const presented = publicNodeKeyFromBase64(body.public_key)
       if (!presented.ok) return fail(400, "pairing.public_key_invalid", presented.error.message)
 
+      if (body.callback_url !== undefined) {
+        const callbackCheck = validateCallbackUrl(body.callback_url, options.config)
+        if (!callbackCheck.ok) return fail(400, "pairing.callback_url_invalid", callbackCheck.error)
+      }
+
       // Proof of possession: the request must be signed by the key it presents,
       // as the agent id it claims. Checked BEFORE the code is consumed.
       const nodeId = nodeIdSchema.parse(body.agent_id)
@@ -337,6 +343,40 @@ async function liveCodeCount(codes: FilePairingCodeStore, at: number): Promise<n
 
 function fail(status: number, code: string, error: string): PairingAcceptResult {
   return { status, body: { error, code } }
+}
+
+function originOf(rawUrl: string | undefined): string | undefined {
+  if (rawUrl === undefined || rawUrl === "") return undefined
+  try {
+    return new URL(rawUrl).origin
+  } catch {
+    return undefined
+  }
+}
+
+function validateCallbackUrl(
+  rawUrl: string,
+  config: BridgeConfig,
+): { readonly ok: true } | { readonly ok: false; readonly error: string } {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return { ok: false, error: "callback_url is not a valid URL." }
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: "callback_url must use http: or https: protocol." }
+  }
+  if (!isTailscaleOrLoopbackHost(parsed.hostname)) {
+    return { ok: false, error: "callback_url host must be a Tailscale or loopback address." }
+  }
+  const ownOrigins = [originOf(config.bridge.public_url), originOf(config.opencode?.base_url)].filter(
+    (origin): origin is string => origin !== undefined,
+  )
+  if (ownOrigins.includes(parsed.origin)) {
+    return { ok: false, error: "callback_url must not point to this worker's own bridge or OpenCode origin." }
+  }
+  return { ok: true }
 }
 
 // ── orchestrator: join ─────────────────────────────────────────────────

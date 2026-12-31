@@ -38,7 +38,7 @@ export interface PermissionPolicy {
    * node (`aibr approve`, ADR 0013). It is never derived from the trigger's
    * caller-written `metadata.plan_status`.
    */
-  decide(tool: string, operatorApproved: boolean): PermissionDecision
+  decide(tool: string, operatorApproved: boolean, patterns?: readonly string[]): PermissionDecision
 }
 
 export interface OpencodePermissionRule {
@@ -63,10 +63,10 @@ export interface OpencodeClient {
   createSession(title: string, directory: string, options?: OpencodeCreateSessionOptions): Promise<CreateSessionResult>
   sendPromptAsync(sessionId: string, prompt: string, directory: string, policy?: OpencodePromptPolicy): Promise<void>
   subscribeEvents(directory: string): Promise<AsyncIterable<OpencodeEvent>>
-  getSessionStatus(sessionId: string): Promise<SessionStatus>
-  getSessionUsage?(sessionId: string): Promise<OpencodeSessionUsage | undefined>
-  replyPermission(sessionId: string, permissionId: string, response: PermissionDecision): Promise<void>
-  abortSession(sessionId: string): Promise<void>
+  getSessionStatus(sessionId: string, directory?: string): Promise<SessionStatus>
+  getSessionUsage?(sessionId: string, directory?: string): Promise<OpencodeSessionUsage | undefined>
+  replyPermission(sessionId: string, permissionId: string, response: PermissionDecision, directory?: string): Promise<void>
+  abortSession(sessionId: string, directory?: string): Promise<void>
 }
 
 export interface OpencodePromptPolicy {

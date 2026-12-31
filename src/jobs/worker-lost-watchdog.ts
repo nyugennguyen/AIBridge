@@ -44,9 +44,14 @@ export async function sweepWorkerLost(options: SweepWorkerLostOptions): Promise<
   for (const entry of entries) {
     if (!WORKER_LOST_ELIGIBLE_STATUSES.has(entry.last_status)) continue
 
-    const anchorMs = Date.parse(entry.last_event_at ?? entry.dispatched_at)
     const currentMs = nowMs()
-    if (!Number.isFinite(anchorMs) || currentMs - anchorMs < options.thresholdMs) continue
+    const parsedEventMs = entry.last_event_at !== undefined ? Date.parse(entry.last_event_at) : Number.NaN
+    const parsedDispatchedMs = Date.parse(entry.dispatched_at)
+    const rawAnchorMs =
+      Number.isFinite(parsedEventMs) && parsedEventMs <= currentMs ? parsedEventMs : parsedDispatchedMs
+    if (!Number.isFinite(rawAnchorMs)) continue
+    const anchorMs = Math.min(rawAnchorMs, currentMs)
+    if (currentMs - anchorMs < options.thresholdMs) continue
 
     const result = await options.ledger.markWorkerLostTransition(entry.job_id, new Date(currentMs).toISOString())
     if (!result.transitioned || result.entry === undefined) continue

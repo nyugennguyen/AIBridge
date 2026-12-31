@@ -224,7 +224,26 @@ export class JobManager {
     return this.withJobLock(id, async () => {
       const current = await this.getJob(id)
       if (TERMINAL_STATUSES.includes(current.status)) throw new Error(`Job ${id} is already ${current.status}`)
-      const next: JobRecord = { ...current, runtimeResult, updatedAt: now }
+      const sanitized: RuntimeJobResult = {
+        ...runtimeResult,
+        summary: this.redactError(runtimeResult.summary),
+        findings: runtimeResult.findings.map((finding) => ({
+          ...finding,
+          title: this.redactError(finding.title),
+          details: this.redactError(finding.details),
+          ...(finding.reproduction !== undefined ? { reproduction: this.redactError(finding.reproduction) } : {}),
+        })),
+        ...(runtimeResult.scriptResults !== undefined
+          ? {
+              scriptResults: runtimeResult.scriptResults.map((entry) => ({
+                ...entry,
+                stdout_tail: this.redactError(entry.stdout_tail),
+                stderr_tail: this.redactError(entry.stderr_tail),
+              })),
+            }
+          : {}),
+      }
+      const next: JobRecord = { ...current, runtimeResult: sanitized, updatedAt: now }
       await this.store.save(next)
       return next
     })

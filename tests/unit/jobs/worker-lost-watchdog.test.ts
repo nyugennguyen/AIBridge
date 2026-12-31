@@ -203,4 +203,34 @@ describe("worker-lost-watchdog (3.3-E4-T7)", () => {
     scheduledFn!()
     expect(listCalls).toBe(1)
   })
+
+  it("clamps future and malformed last_event_at back to dispatched_at so worker_lost cannot be disabled", async () => {
+    const dir = makeStateDir()
+    const ledger = new FileDispatchLedger(dir)
+    const t0 = Date.parse("2026-12-26T10:00:00.000Z")
+    const thresholdMs = 300_000
+
+    await ledger.recordDispatch({ job_id: "j_future", peer: "w1", status: "running", at: new Date(t0).toISOString() })
+    await ledger.applyEvent({
+      job_id: "j_future",
+      seq: 1,
+      status: "running",
+      occurred_at: "2099-01-01T00:00:00.000Z",
+    })
+
+    await ledger.recordDispatch({ job_id: "j_malformed", peer: "w1", status: "running", at: new Date(t0).toISOString() })
+    await ledger.applyEvent({
+      job_id: "j_malformed",
+      seq: 1,
+      status: "running",
+      occurred_at: "not-a-valid-timestamp",
+    })
+
+    const marked = await sweepWorkerLost({
+      ledger,
+      thresholdMs,
+      nowMs: () => t0 + thresholdMs,
+    })
+    expect(marked.map((e) => e.job_id).sort()).toEqual(["j_future", "j_malformed"])
+  })
 })

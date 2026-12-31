@@ -305,4 +305,115 @@ describe("JobRunner", () => {
     expect(terminal?.status).toBe("completed")
     expect(terminal?.runtimeResult?.summary).toContain("scripts/check.sh exited 0")
   })
+
+  it("terminates launched driver before releasing worktree when attachRuntimeSession or markRunning throws", async () => {
+    const order: string[] = []
+    const store = new InMemoryJobStore()
+    const jobs = new JobManager(store)
+    const originalAttach = jobs.attachRuntimeSession.bind(jobs)
+    jobs.attachRuntimeSession = async () => {
+      order.push("attach_throw")
+      throw new Error("store write failed")
+    }
+
+    const driver: RuntimeDriver = {
+      kind: "codex",
+      async launch(): Promise<DriverRunHandle> {
+        order.push("launch")
+        const q = new AsyncEventQueue<JobEventInput>()
+        return {
+          runtimeSessionId: "sess-fail-attach",
+          events: () => q,
+          interrupt: async () => undefined,
+          terminate: async () => {
+            order.push("terminate")
+          },
+          result: () => Promise.resolve({ state: "completed", summary: "ok", findings: [] }),
+        }
+      },
+    }
+
+    const runner = new JobRunner({
+      config: baseConfig({ work: {} }),
+      jobManager: jobs,
+      reportTerminalJob: async () => undefined,
+      driver,
+      workspaces: {
+        createWorktree: async (_repo, jobId) => `/wt/${jobId}`,
+        removeWorktree: async () => {
+          order.push("remove_worktree")
+        },
+      },
+    })
+
+    const created = await jobs.createJob(validTrigger({ job_id: "attach_fail", capability: "work" }) as JobRecord["trigger"])
+    const withCheckout = { ...created, checkout: { repo: "app", ref: "main", sha: "c".repeat(40) } }
+    await store.save(withCheckout)
+
+    await expect(runner.start(withCheckout)).rejects.toBeInstanceOf(JobLaunchError)
+    expect(order).toEqual(["launch", "attach_throw", "terminate", "remove_worktree"])
+    expect(runner.activeJobIds()).toEqual([])
+
+    // Also verify markRunning throw after successful attach terminates driver before worktree removal.
+    order.length = 0
+    jobs.attachRuntimeSession = originalAttach
+    jobs.markRunning = async () => {
+      order.push("mark_running_throw")
+      throw new Error("mark running failed")
+    }
+    const created2 = await jobs.createJob(validTrigger({ job_id: "run_fail", capability: "work" }) as JobRecord["trigger"])
+    const withCheckout2 = { ...created2, checkout: { repo: "app", ref: "main", sha: "d".repeat(40) } }
+    await store.save(withCheckout2)
+
+    await expect(runner.start(withCheckout2)).rejects.toBeInstanceOf(JobLaunchError)
+    expect(order).toEqual(["launch", "mark_running_throw", "terminate", "remove_worktree"])
+    expect(runner.activeJobIds()).toEqual([])
+  })
+
+  it("returns timed_out without launching driver when pre script exhausts the deadline", async () => {
+    let now = 1_000
+    let launchCalls = 0
+    const jobs = new JobManager(new InMemoryJobStore())
+
+    const driver: RuntimeDriver = {
+      kind: "codex",
+      async launch(): Promise<DriverRunHandle> {
+        launchCalls += 1
+        throw new Error("should not launch")
+      },
+    }
+
+    const runner = new JobRunner({
+      config: baseConfig({ withPre: { pre: ["slow.sh"], timeout_s: 5 } }),
+      jobManager: jobs,
+      reportTerminalJob: async () => undefined,
+      driver,
+      clock: () => now,
+      scripts: {
+        start(input: { phase: ScriptResult["phase"]; script: string }): RunningScript {
+          now += 6_000
+          return {
+            kill: () => undefined,
+            result: Promise.resolve({
+              phase: input.phase,
+              script: input.script,
+              exit_code: 0,
+              timed_out: false,
+              duration_ms: 6_000,
+              stdout_tail: "done late",
+              stderr_tail: "",
+            }),
+          }
+        },
+      },
+    })
+
+    const job = await jobs.createJob(validTrigger({ job_id: "pre_timeout", capability: "withPre" }) as JobRecord["trigger"])
+    const launch = await runner.start(job)
+    const terminal = await runner.monitor(launch)
+
+    expect(launchCalls).toBe(0)
+    expect(terminal?.status).toBe("timed_out")
+    expect(terminal?.runtimeResult?.summary).toBe("Job timed out before runtime launch")
+  })
 })

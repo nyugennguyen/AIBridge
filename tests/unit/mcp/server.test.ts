@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest"
 import { BridgeTools, TOOL_DEFINITIONS, type BridgeToolDeps } from "../../../src/mcp/bridge-tools.js"
-import { McpServer, serveStdio } from "../../../src/mcp/server.js"
+import { McpServer, formatChannelNotification, serveStdio } from "../../../src/mcp/server.js"
 import { CLI_VERSION } from "../../../src/version.js"
+import { buildWakePayload } from "../../../src/wake/payload.js"
 
 const TOKEN = "tok_SECRET_abcdef123456"
 const HOME = "/home/test"
@@ -87,7 +88,7 @@ describe("MCP protocol", () => {
   it("initialize echoes a supported protocol version and reports serverInfo", async () => {
     const out = JSON.parse((await server().handleLine(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }))) as string)
     expect(out.result.protocolVersion).toBe("2025-03-26")
-    expect(out.result.capabilities).toEqual({ tools: {} })
+    expect(out.result.capabilities).toEqual({ tools: {}, experimental: { "claude/channel": {} } })
     expect(out.result.serverInfo).toEqual({ name: "aibridge", version: CLI_VERSION })
   })
 
@@ -152,6 +153,35 @@ describe("MCP protocol", () => {
     expect(frames).toHaveLength(3)
     for (const frame of frames) expect(JSON.parse(frame).jsonrpc).toBe("2.0")
     expect(written.every((w) => w.endsWith("\n"))).toBe(true)
+  })
+
+  it("formatChannelNotification emits strict JSON-RPC notification with <= 1 KB untrusted framing", () => {
+    const payload = buildWakePayload({
+      jobId: "job-123",
+      peer: "staging",
+      status: "completed",
+      summary: "x".repeat(2500),
+    })
+    const line = formatChannelNotification({ wake_id: "wake:job-123:terminal", payload })
+    expect(line.endsWith("\n")).toBe(true)
+    const frame = JSON.parse(line) as {
+      jsonrpc: string
+      id?: unknown
+      method: string
+      params: { content: string; meta: Record<string, unknown> }
+    }
+    expect(frame.jsonrpc).toBe("2.0")
+    expect(frame.id).toBeUndefined()
+    expect(frame.method).toBe("notifications/claude/channel")
+    expect(frame.params.content).toContain("[untrusted worker output]")
+    expect(Buffer.byteLength(frame.params.content, "utf8")).toBeLessThanOrEqual(1024)
+    expect(frame.params.meta).toEqual({
+      job_id: "job-123",
+      peer: "staging",
+      status: "completed",
+      display_state: "done",
+      untrusted_worker_output: "true",
+    })
   })
 })
 
@@ -282,6 +312,31 @@ describe("bridge_dispatch", () => {
     expect(parsed.entries?.[0]).toMatchObject({ job_id: "job-uuid-1", peer: "staging", last_status: "accepted" })
   })
 
+  it("prefers non-authoritative orchestrator_session_id over env vars for wake routing only", async () => {
+    const { deps, calls, written } = makeDeps(
+      () => json({ accepted: true, job_id: "job-uuid-1", status: "accepted" }, 202),
+      { env: { CLAUDE_SESSION_ID: "env-sess-1" } },
+    )
+    const res = await toolsFor(deps).call("bridge_dispatch", { ...args, orchestrator_session_id: "  explicit-sess-2  " })
+    expect(res.isError).toBeUndefined()
+    const sent = JSON.parse(calls[0]!.body as string) as Record<string, unknown>
+    expect(sent.orchestrator_session_id).toBeUndefined()
+    const ledger = Object.entries(written).find(([path]) => path.endsWith("dispatch-ledger.json"))
+    const parsed = JSON.parse(ledger?.[1] ?? "{}") as { entries?: Array<Record<string, unknown>> }
+    expect(parsed.entries?.[0]?.orchestrator_session_id).toBe("explicit-sess-2")
+  })
+
+  it("falls back to env session id when orchestrator_session_id is blank", async () => {
+    const { deps, written } = makeDeps(
+      () => json({ accepted: true, job_id: "job-uuid-1", status: "accepted" }, 202),
+      { env: { CLAUDE_SESSION_ID: "env-sess-1" } },
+    )
+    await toolsFor(deps).call("bridge_dispatch", { ...args, orchestrator_session_id: "   " })
+    const ledger = Object.entries(written).find(([path]) => path.endsWith("dispatch-ledger.json"))
+    const parsed = JSON.parse(ledger?.[1] ?? "{}") as { entries?: Array<Record<string, unknown>> }
+    expect(parsed.entries?.[0]?.orchestrator_session_id).toBe("env-sess-1")
+  })
+
   it("reads terminal status and cached report from the dispatch ledger without hitting the network", async () => {
     const { deps, calls, written } = makeDeps(() => json({ error: "should not be called" }, 500))
     const ledgerState = {
@@ -313,9 +368,9 @@ describe("bridge_dispatch", () => {
       readFile: async (p: string) => (p.endsWith("dispatch-ledger.json") ? JSON.stringify(ledgerState) : origRead(p)),
     })
     const statusBody = JSON.parse(textOf(await tools.call("bridge_status", { job_id: "cached-job", target: "staging" })))
-    expect(statusBody).toMatchObject({ job_id: "cached-job", status: "completed", final: true, source: "ledger" })
+    expect(statusBody).toMatchObject({ job_id: "cached-job", status: "completed", display_state: "done", final: true, source: "ledger" })
     const resultBody = JSON.parse(textOf(await tools.call("bridge_result", { job_id: "cached-job", target: "staging" })))
-    expect(resultBody).toMatchObject({ job_id: "cached-job", status: "completed", final: true, summary: "cached summary", source: "ledger" })
+    expect(resultBody).toMatchObject({ job_id: "cached-job", status: "completed", display_state: "done", final: true, summary: "cached summary", source: "ledger" })
     expect(calls).toHaveLength(0)
     const updated = JSON.parse(Object.entries(written).find(([p]) => p.endsWith("dispatch-ledger.json"))?.[1] ?? "{}") as { entries?: Array<{ read: boolean }> }
     expect(updated.entries?.[0]?.read).toBe(true)
@@ -323,21 +378,39 @@ describe("bridge_dispatch", () => {
 })
 
 describe("bridge_status / bridge_result / bridge_cancel", () => {
-  it("bridge_status reports status and finality", async () => {
+  it("bridge_status reports status, display_state, and finality", async () => {
     const { deps, calls } = makeDeps(() => json({ id: "j1", status: "running", updatedAt: "t" }))
     const body = JSON.parse(textOf(await toolsFor(deps).call("bridge_status", { job_id: "j1", target: "staging" })))
-    expect(body).toMatchObject({ status: "running", final: false })
+    expect(body).toMatchObject({ status: "running", display_state: "working", final: false })
     expect(calls[0]?.url).toBe("http://staging.ts.net:8787/jobs/j1")
   })
 
-  it("bridge_result surfaces summary and findings, including nested reports", async () => {
+  it("bridge_status omits display_state when status is unknown", async () => {
+    const { deps } = makeDeps(() => json({ id: "j1", status: "unknown", updatedAt: "t" }))
+    const body = JSON.parse(textOf(await toolsFor(deps).call("bridge_status", { job_id: "j1", target: "staging" })))
+    expect(body.status).toBe("unknown")
+    expect("display_state" in body).toBe(false)
+  })
+
+  it("bridge_result surfaces summary, display_state, and findings, including nested reports", async () => {
     const { deps } = makeDeps(() =>
       json({ id: "j1", status: "completed", report: { summary: "2 failing", findings: [{ severity: "high", title: "x", details: "y" }] } }),
     )
     const body = JSON.parse(textOf(await toolsFor(deps).call("bridge_result", { job_id: "j1", target: "staging" })))
     expect(body.final).toBe(true)
+    expect(body.display_state).toBe("done")
     expect(body.summary).toBe("2 failing")
     expect(body.findings).toHaveLength(1)
+  })
+
+  it("bridge_result maps cancelled failures to stopped and omits display_state on unknown", async () => {
+    const cancelled = makeDeps(() => json({ id: "j1", status: "failed", error: "cancelled by requester" }))
+    const cancelledBody = JSON.parse(textOf(await toolsFor(cancelled.deps).call("bridge_result", { job_id: "j1", target: "staging" })))
+    expect(cancelledBody.display_state).toBe("stopped")
+
+    const unknown = makeDeps(() => json({ id: "j1", status: "unknown" }))
+    const unknownBody = JSON.parse(textOf(await toolsFor(unknown.deps).call("bridge_result", { job_id: "j1", target: "staging" })))
+    expect("display_state" in unknownBody).toBe(false)
   })
 
   it("bridge_result is honest when the bridge stored no summary", async () => {
@@ -460,14 +533,30 @@ describe("bridge_await", () => {
     let n = 0
     const { deps } = makeDeps(() => json({ status: ++n < 3 ? "running" : "completed", summary: "ok" }))
     const body = JSON.parse(textOf(await toolsFor(deps).call("bridge_await", { job_id: "j1", target: "staging", timeout_s: 30 })))
-    expect(body).toMatchObject({ status: "completed", still_running: false, summary: "ok" })
+    expect(body).toMatchObject({ status: "completed", display_state: "done", still_running: false, summary: "ok" })
     expect(n).toBe(3)
+  })
+
+  it("returns display_state needs_input on awaiting_approval and working when still_running", async () => {
+    const approval = makeDeps(() => json({ status: "awaiting_approval" }))
+    const approvalBody = JSON.parse(textOf(await toolsFor(approval.deps).call("bridge_await", { job_id: "j1", target: "staging" })))
+    expect(approvalBody).toMatchObject({ status: "awaiting_approval", display_state: "needs_input", still_running: true })
+
+    const running = makeDeps(() => json({ status: "running" }))
+    const runningBody = JSON.parse(textOf(await toolsFor(running.deps).call("bridge_await", { job_id: "j1", target: "staging", timeout_s: 1 })))
+    expect(runningBody).toMatchObject({ status: "running", display_state: "working", still_running: true })
+
+    const unknown = makeDeps(() => json({ status: "unknown" }))
+    const unknownBody = JSON.parse(textOf(await toolsFor(unknown.deps).call("bridge_await", { job_id: "j1", target: "staging", timeout_s: 1 })))
+    expect(unknownBody.status).toBe("unknown")
+    expect("display_state" in unknownBody).toBe(false)
   })
 
   it("polls every 2s and caps the wait at 120s even if asked for more", async () => {
     const { deps, calls } = makeDeps(() => json({ status: "running" }))
     const body = JSON.parse(textOf(await toolsFor(deps).call("bridge_await", { job_id: "j1", target: "staging", timeout_s: 9999 })))
     expect(body.still_running).toBe(true)
+    expect(body.display_state).toBe("working")
     expect(body.message).toMatch(/call bridge_await again/i)
     // 120s / 2s poll interval = 60 sleeps => 61 fetches, never more.
     expect(calls.length).toBe(61)
@@ -482,7 +571,7 @@ describe("bridge_await", () => {
   it("treats failed as final", async () => {
     const { deps } = makeDeps(() => json({ status: "failed", error: "boom" }))
     const body = JSON.parse(textOf(await toolsFor(deps).call("bridge_await", { job_id: "j1", target: "staging" })))
-    expect(body).toMatchObject({ status: "failed", still_running: false, error: "boom" })
+    expect(body).toMatchObject({ status: "failed", display_state: "failed", still_running: false, error: "boom" })
   })
 })
 

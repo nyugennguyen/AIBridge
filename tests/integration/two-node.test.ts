@@ -107,9 +107,9 @@ describe("two-node loopback flow: orchestrator-only + worker (3.3-E1-T9)", () =>
         return (async function* () {
           yield {
             type: "message.part.updated",
-            properties: { part: { type: "text", text: "two-node loop succeeded" } },
+            properties: { sessionID: "ses_1", part: { type: "text", text: "two-node loop succeeded" } },
           }
-          yield { type: "session.idle", properties: {} }
+          yield { type: "session.idle", properties: { sessionID: "ses_1" } }
         })()
       }
     }

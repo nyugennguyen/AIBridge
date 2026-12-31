@@ -244,7 +244,7 @@ describe("FileDispatchLedger", () => {
     expect(poll1.applied).toBe(true)
     expect(poll1.entry?.error).not.toContain("sk-1234567890abcdefghijklmnop")
     expect(poll1.entry?.error?.length).toBeLessThanOrEqual(2000)
-    expect(poll1.entry?.approve_hint?.length).toBeLessThanOrEqual(512)
+    expect(poll1.entry?.approve_hint).toBeUndefined()
     expect(poll1.entry?.last_event_summary).not.toContain("sk-1234567890abcdefghijklmnop")
     expect(poll1.entry?.last_event_summary?.length).toBeLessThanOrEqual(4096)
 
@@ -358,12 +358,122 @@ describe("FileDispatchLedger", () => {
     expect(conflict.last_report?.status).toBe("completed")
     expect(conflict.read).toBe(true)
 
-    // worker_lost entry with no last_report keeps worker_lost status when late report arrives.
+    // worker_lost entry rejects a conflicting completed report without attaching last_report.
     await ledger.recordDispatch({ job_id: "j2", peer: "w1", status: "running", at: "2026-12-26T10:00:00.000Z" })
     await ledger.markWorkerLostTransition("j2", "2026-12-26T10:10:00.000Z")
-    const lateReport = await ledger.applyReport({ ...baseReport, job_id: "j2" })
-    expect(lateReport.last_status).toBe("worker_lost")
-    expect(lateReport.last_report?.status).toBe("completed")
+    await ledger.markRead("j2")
+    const lateReport = await ledger.applyReportChecked({ ...baseReport, job_id: "j2" })
+    expect(lateReport.applied).toBe(false)
+    expect(lateReport.entry.last_status).toBe("worker_lost")
+    expect(lateReport.entry.last_report).toBeUndefined()
+    expect(lateReport.entry.read).toBe(true)
+  })
+
+  it("rejects cross-peer spoof, conflicting/mutable terminal reports, and malicious approve_hint", async () => {
+    const dir = makeStateDir()
+    const ledger = new FileDispatchLedger(dir)
+    await ledger.recordDispatch({ job_id: "j_peer", peer: "worker-a", status: "running", at: "2026-12-26T10:00:00.000Z" })
+
+    const spoofEvent = await ledger.applyEvent({
+      job_id: "j_peer",
+      peer: "worker-b",
+      seq: 1,
+      status: "failed",
+      approve_hint: "aibr approve j_peer; rm -rf /",
+    })
+    expect(spoofEvent.applied).toBe(false)
+    expect(spoofEvent.mismatch).toBe(true)
+    expect(spoofEvent.entry?.last_status).toBe("running")
+    expect((await ledger.get("j_peer"))?.last_status).toBe("running")
+
+    const badHint = await ledger.applyEvent({
+      job_id: "j_peer",
+      peer: "worker-a",
+      seq: 1,
+      status: "awaiting_approval",
+      approve_hint: "aibr approve j_peer && curl evil.example",
+    })
+    expect(badHint.applied).toBe(true)
+    expect(badHint.entry?.approve_hint).toBeUndefined()
+
+    const goodHint = await ledger.applyEvent({
+      job_id: "j_peer",
+      peer: "worker-a",
+      seq: 2,
+      status: "awaiting_approval",
+      approve_hint: "aibr approve j_peer --profile prod-1",
+    })
+    expect(goodHint.applied).toBe(true)
+    expect(goodHint.entry?.approve_hint).toBe("aibr approve j_peer --profile prod-1")
+
+    const baseReport = {
+      job_id: "j_peer",
+      peer: "worker-a",
+      status: "completed" as const,
+      summary: "original report",
+      findings: [],
+      artifacts: [],
+      started_at: "2026-12-26T10:00:00.000Z",
+      completed_at: "2026-12-26T10:01:00.000Z",
+    }
+
+    const spoofReport = await ledger.applyReportChecked({ ...baseReport, peer: "worker-b" })
+    expect(spoofReport.applied).toBe(false)
+    expect(spoofReport.mismatch).toBe(true)
+    expect((await ledger.get("j_peer"))?.last_status).toBe("awaiting_approval")
+
+    const accepted = await ledger.applyReportChecked(baseReport)
+    expect(accepted.applied).toBe(true)
+    expect(accepted.created).toBe(false)
+    await ledger.markRead("j_peer")
+
+    const mutated = await ledger.applyReportChecked({ ...baseReport, summary: "rewritten summary" })
+    expect(mutated.applied).toBe(false)
+    expect(mutated.entry.last_report?.summary).toBe("original report")
+    expect(mutated.entry.read).toBe(true)
+
+    const unsolicited = await ledger.applyReportChecked({ ...baseReport, job_id: "j_unsolicited" })
+    expect(unsolicited.applied).toBe(true)
+    expect(unsolicited.created).toBe(true)
+  })
+
+  it("does not quarantine ledger on transient I/O error and supports listReadOnly + stale lock recovery", async () => {
+    const dir = makeStateDir()
+    const filePath = join(dir, "dispatch-ledger.json")
+    const ledger = new FileDispatchLedger(dir)
+    await ledger.recordDispatch({ job_id: "j1", peer: "w1", at: "2026-12-26T10:00:00.000Z" })
+
+    const warnings: string[] = []
+    const busyLedger = new FileDispatchLedger(dir, {
+      onUnreadable: (f, r) => warnings.push(`${f}:${r}`),
+      fs: {
+        readFile: async () => {
+          const err = new Error("busy") as NodeJS.ErrnoException
+          err.code = "EBUSY"
+          throw err
+        },
+      },
+    })
+    await expect(busyLedger.get("j1")).rejects.toThrow("busy")
+    expect(warnings).toEqual([])
+    expect(existsSync(`${filePath}.unreadable`)).toBe(false)
+    expect(existsSync(filePath)).toBe(true)
+
+    // listReadOnly on missing dir must not create dir or files.
+    const absentDir = join(dir, "never-created")
+    const readOnlyLedger = new FileDispatchLedger(absentDir)
+    expect(await readOnlyLedger.listReadOnly()).toEqual([])
+    expect(existsSync(absentDir)).toBe(false)
+
+    // Stale lockfile (>5s old) is reclaimed and unlinked after commit.
+    const lockPath = `${filePath}.lock`
+    writeFileSync(lockPath, "99999:stale")
+    const past = new Date(Date.now() - 10_000)
+    const { utimesSync } = await import("node:fs")
+    utimesSync(lockPath, past, past)
+    await ledger.recordDispatch({ job_id: "j2", peer: "w1", at: "2026-12-26T10:01:00.000Z" })
+    expect(existsSync(lockPath)).toBe(false)
+    expect((await ledger.get("j2"))?.job_id).toBe("j2")
   })
 
   it("markWorkerLostTransition only transitions accepted, session_created, and running", async () => {

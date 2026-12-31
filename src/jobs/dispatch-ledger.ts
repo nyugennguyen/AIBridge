@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises"
+import { dirname, join } from "node:path"
 import { z } from "zod"
 import { jobHandoffPayloadSchema } from "../config/schemas.js"
 import type { JobHandoffPayload, JobPushEventKind } from "../config/types.js"
@@ -87,6 +87,7 @@ export interface RecordDispatchInput {
 
 export interface ApplyEventInput {
   readonly job_id: string
+  readonly peer?: string
   readonly seq: number
   readonly status?: DispatchStatus
   readonly kind?: JobPushEventKind
@@ -98,18 +99,33 @@ export interface ApplyEventInput {
   readonly report?: DispatchReportSummary
 }
 
+export interface ApplyEventResult {
+  readonly applied: boolean
+  readonly mismatch?: boolean
+  readonly entry?: DispatchLedgerEntry
+}
+
 export interface ApplyReportInput extends DispatchReportSummary {
   readonly job_id: string
   readonly peer: string
+}
+
+export interface ApplyReportResult {
+  readonly applied: boolean
+  readonly mismatch?: boolean
+  readonly created?: boolean
+  readonly entry: DispatchLedgerEntry
 }
 
 export interface DispatchLedger {
   recordDispatch(input: RecordDispatchInput): Promise<DispatchLedgerEntry>
   get(jobId: string): Promise<DispatchLedgerEntry | undefined>
   list(filter?: DispatchLedgerFilter): Promise<DispatchLedgerEntry[]>
-  applyEvent(input: ApplyEventInput): Promise<{ readonly applied: boolean; readonly entry?: DispatchLedgerEntry }>
+  applyEvent(input: ApplyEventInput): Promise<ApplyEventResult>
   applyReport(input: ApplyReportInput): Promise<DispatchLedgerEntry>
+  applyReportChecked?(input: ApplyReportInput): Promise<ApplyReportResult>
   markRead(jobId: string): Promise<boolean>
+  bindSessionId?(jobId: string, sessionId: string): Promise<boolean>
   markWorkerLost(jobId: string, at?: string): Promise<DispatchLedgerEntry | undefined>
   markWorkerLostTransition(
     jobId: string,
@@ -140,6 +156,19 @@ const WORKER_LOST_ELIGIBLE_STATUSES = new Set<DispatchStatus>(["accepted", "sess
 const MAX_ERROR_CHARS = 2000
 const MAX_APPROVE_HINT_CHARS = 512
 const MAX_SUMMARY_CHARS = 4096
+const LOCK_STALE_MS = 5_000
+const LOCK_TIMEOUT_MS = 6_000
+const LOCK_RETRY_DELAY_MS = 15
+
+/** Allowed wire format for worker-supplied `approve_hint` values. */
+export const APPROVE_HINT_PATTERN = /^aibr approve [A-Za-z0-9._:-]+(?: --profile [a-z0-9-]+)?$/
+
+/** Returns `value` if it strictly matches `APPROVE_HINT_PATTERN` and length bounds; otherwise `undefined`. */
+export function sanitizeApproveHint(value: string | null | undefined): string | undefined {
+  if (typeof value !== "string") return undefined
+  if (value.length > MAX_APPROVE_HINT_CHARS) return undefined
+  return APPROVE_HINT_PATTERN.test(value) ? value : undefined
+}
 
 function sanitizeBoundedText(value: string, maxChars: number): string {
   return redactSecretsFromText(value).slice(0, maxChars)
@@ -181,6 +210,7 @@ export class FileDispatchLedger implements DispatchLedger {
   private readonly now: () => string
   private readonly onUnreadable: (file: string, reason: string) => void
   private readonly fs: LedgerFs
+  private readonly useFileLock: boolean
   private readonly entries = new Map<string, DispatchLedgerEntry>()
   private importedLegacy = false
   private legacyChecked = false
@@ -202,6 +232,7 @@ export class FileDispatchLedger implements DispatchLedger {
       unlink: options.fs?.unlink ?? unlink,
       mkdir: options.fs?.mkdir ?? mkdir,
     }
+    this.useFileLock = options.fs === undefined
   }
 
   async importLegacyMcpJobs(): Promise<number> {
@@ -243,24 +274,46 @@ export class FileDispatchLedger implements DispatchLedger {
   async list(filter: DispatchLedgerFilter = {}): Promise<DispatchLedgerEntry[]> {
     return this.enqueue(async () => {
       await this.syncFromDisk()
-      let items = [...this.entries.values()]
-      if (filter.peer !== undefined) items = items.filter((e) => e.peer === filter.peer)
-      if (filter.unreadOnly) items = items.filter((e) => !e.read)
-      if (filter.status !== undefined) items = items.filter((e) => e.last_status === filter.status)
-      if (filter.orchestratorSessionId !== undefined) {
-        items = items.filter((e) => e.orchestrator_session_id === filter.orchestratorSessionId)
-      }
-      items.sort((a, b) => b.updated_at.localeCompare(a.updated_at))
-      if (filter.limit !== undefined && filter.limit >= 0) items = items.slice(0, filter.limit)
-      return items
+      return this.filterEntries(this.entries.values(), filter)
     })
   }
 
-  async applyEvent(input: ApplyEventInput): Promise<{ readonly applied: boolean; readonly entry?: DispatchLedgerEntry }> {
+  /**
+   * Reads ledger entries from disk without creating directories/files, taking
+   * the lockfile, running legacy import, or renaming unreadable files.
+   */
+  async listReadOnly(filter: DispatchLedgerFilter = {}): Promise<DispatchLedgerEntry[]> {
+    try {
+      const raw = await this.fs.readFile(this.filePath, "utf8")
+      const parsed = dispatchLedgerFileSchema.safeParse(JSON.parse(raw))
+      if (!parsed.success) return []
+      return this.filterEntries(parsed.data.entries, filter)
+    } catch {
+      return []
+    }
+  }
+
+  private filterEntries(source: Iterable<DispatchLedgerEntry>, filter: DispatchLedgerFilter): DispatchLedgerEntry[] {
+    let items = [...source]
+    if (filter.peer !== undefined) items = items.filter((e) => e.peer === filter.peer)
+    if (filter.unreadOnly) items = items.filter((e) => !e.read)
+    if (filter.status !== undefined) items = items.filter((e) => e.last_status === filter.status)
+    if (filter.orchestratorSessionId !== undefined) {
+      items = items.filter((e) => e.orchestrator_session_id === filter.orchestratorSessionId)
+    }
+    items.sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+    if (filter.limit !== undefined && filter.limit >= 0) items = items.slice(0, filter.limit)
+    return items
+  }
+
+  async applyEvent(input: ApplyEventInput): Promise<ApplyEventResult> {
     return this.enqueue(async () => {
       await this.syncFromDisk()
       const existing = this.entries.get(input.job_id)
       if (existing === undefined) return { applied: false }
+      if (input.peer !== undefined && existing.peer !== input.peer) {
+        return { applied: false, mismatch: true, entry: existing }
+      }
       if (input.seq < 0) return { applied: false, entry: existing }
       if (input.seq > 0 && input.seq <= existing.last_event_seq) {
         return { applied: false, entry: existing }
@@ -297,6 +350,7 @@ export class FileDispatchLedger implements DispatchLedger {
           : ERROR_STATUSES.has(nextStatus)
             ? existing.error
             : undefined
+      const approveHint = sanitizeApproveHint(input.approve_hint)
       const { error: _staleError, ...base } = existing
       const updated: DispatchLedgerEntry = {
         ...base,
@@ -304,9 +358,7 @@ export class FileDispatchLedger implements DispatchLedger {
         last_event_seq: Math.max(existing.last_event_seq, input.seq),
         last_event_at: at,
         ...(nextError !== undefined ? { error: nextError } : {}),
-        ...(input.approve_hint !== undefined
-          ? { approve_hint: sanitizeBoundedText(input.approve_hint, MAX_APPROVE_HINT_CHARS) }
-          : {}),
+        ...(approveHint !== undefined ? { approve_hint: approveHint } : {}),
         ...(input.summary !== undefined
           ? { last_event_summary: sanitizeBoundedText(input.summary, MAX_SUMMARY_CHARS) }
           : {}),
@@ -320,7 +372,7 @@ export class FileDispatchLedger implements DispatchLedger {
     })
   }
 
-  async applyReport(input: ApplyReportInput): Promise<DispatchLedgerEntry> {
+  async applyReportChecked(input: ApplyReportInput): Promise<ApplyReportResult> {
     return this.enqueue(async () => {
       await this.syncFromDisk()
       const at = input.completed_at || this.now()
@@ -338,16 +390,14 @@ export class FileDispatchLedger implements DispatchLedger {
           updated_at: at,
         }
         await this.commitWith(entry)
-        return entry
+        return { applied: true, created: true, entry }
+      }
+      if (existing.peer !== input.peer) {
+        return { applied: false, mismatch: true, created: false, entry: existing }
       }
       if (TERMINAL_STATUSES.has(existing.last_status)) {
-        if (existing.last_report !== undefined) {
-          if (existing.last_status !== report.status) {
-            return existing
-          }
-          if (existing.last_report.status === report.status && existing.last_report.summary === report.summary) {
-            return existing
-          }
+        if (existing.last_status !== report.status || existing.last_report !== undefined) {
+          return { applied: false, created: false, entry: existing }
         }
         const entry: DispatchLedgerEntry = {
           ...existing,
@@ -356,7 +406,7 @@ export class FileDispatchLedger implements DispatchLedger {
           updated_at: at,
         }
         await this.commitWith(entry)
-        return entry
+        return { applied: true, created: false, entry }
       }
       const { error: _staleError, ...base } = existing
       const keepError = ERROR_STATUSES.has(report.status) && existing.error !== undefined
@@ -369,8 +419,13 @@ export class FileDispatchLedger implements DispatchLedger {
         updated_at: at,
       }
       await this.commitWith(entry)
-      return entry
+      return { applied: true, created: false, entry }
     })
+  }
+
+  async applyReport(input: ApplyReportInput): Promise<DispatchLedgerEntry> {
+    const result = await this.applyReportChecked(input)
+    return result.entry
   }
 
   async markRead(jobId: string): Promise<boolean> {
@@ -380,6 +435,24 @@ export class FileDispatchLedger implements DispatchLedger {
       if (existing === undefined) return false
       if (existing.read) return true
       await this.commitWith({ ...existing, read: true })
+      return true
+    })
+  }
+
+  /**
+   * Bind `orchestrator_session_id` (non-authoritative routing metadata only)
+   * when it is currently unset. Returns `true` if updated, `false` otherwise.
+   */
+  async bindSessionId(jobId: string, sessionId: string): Promise<boolean> {
+    return this.enqueue(async () => {
+      if (sessionId === "") return false
+      await this.syncFromDisk()
+      const existing = this.entries.get(jobId)
+      if (existing === undefined) return false
+      if (existing.orchestrator_session_id !== undefined && existing.orchestrator_session_id !== "") {
+        return false
+      }
+      await this.commitWith({ ...existing, orchestrator_session_id: sessionId })
       return true
     })
   }
@@ -429,16 +502,24 @@ export class FileDispatchLedger implements DispatchLedger {
     try {
       const raw = await this.fs.readFile(this.filePath, "utf8")
       const parsed = dispatchLedgerFileSchema.safeParse(JSON.parse(raw))
-      if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? "invalid ledger schema")
+      if (!parsed.success) throw parsed.error
       this.entries.clear()
       this.importedLegacy = parsed.data.imported_legacy === true
       for (const entry of parsed.data.entries) this.entries.set(entry.job_id, entry)
     } catch (error) {
-      this.entries.clear()
-      if (!isEnoent(error)) {
-        const reason = error instanceof Error ? error.message : String(error)
+      if (isEnoent(error)) {
+        this.entries.clear()
+      } else if (error instanceof SyntaxError || error instanceof z.ZodError) {
+        this.entries.clear()
+        const reason =
+          error instanceof z.ZodError
+            ? (error.issues[0]?.message ?? "invalid ledger schema")
+            : error.message
         this.onUnreadable(this.filePath, reason)
         await this.fs.rename(this.filePath, `${this.filePath}.unreadable`).catch(() => undefined)
+      } else {
+        // Transient I/O error (e.g. EBUSY, EAGAIN, EMFILE): never quarantine or clear state.
+        throw error
       }
     }
     if (runLegacy && !this.importedLegacy && !this.legacyChecked) {
@@ -511,13 +592,70 @@ export class FileDispatchLedger implements DispatchLedger {
     }
   }
 
+  private async withFileLock<T>(task: () => Promise<T>): Promise<T> {
+    if (!this.useFileLock) return task()
+    const lockPath = `${this.filePath}.lock`
+    await this.fs.mkdir(dirname(this.filePath), { recursive: true })
+    const token = `${process.pid}:${randomUUID()}`
+    const deadline = Date.now() + LOCK_TIMEOUT_MS
+    let acquired = false
+
+    while (!acquired) {
+      try {
+        const handle = await open(lockPath, "wx", 0o600)
+        try {
+          await handle.writeFile(token, "utf8")
+        } finally {
+          await handle.close()
+        }
+        acquired = true
+      } catch (error) {
+        if (errorCode(error) !== "EEXIST") throw error
+        try {
+          const info = await stat(lockPath)
+          if (Date.now() - info.mtimeMs >= LOCK_STALE_MS) {
+            await this.fs.unlink(lockPath).catch(() => undefined)
+            continue
+          }
+        } catch (statError) {
+          if (isEnoent(statError)) continue
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out acquiring dispatch ledger lock ${lockPath}`)
+        }
+        await sleepMs(LOCK_RETRY_DELAY_MS)
+      }
+    }
+
+    try {
+      return await task()
+    } finally {
+      try {
+        const owner = await this.fs.readFile(lockPath, "utf8")
+        if (owner === token) {
+          await this.fs.unlink(lockPath).catch(() => undefined)
+        }
+      } catch {
+        // Lock was already removed or replaced.
+      }
+    }
+  }
+
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
-    const run = this.writeChain.then(task, task)
+    const run = this.writeChain.then(() => this.withFileLock(task), () => this.withFileLock(task))
     this.writeChain = run.then(() => undefined, () => undefined)
     return run
   }
 }
 
+function errorCode(error: unknown): unknown {
+  return error !== null && typeof error === "object" ? (error as { code?: unknown }).code : undefined
+}
+
 function isEnoent(error: unknown): boolean {
-  return error !== null && typeof error === "object" && (error as { code?: unknown }).code === "ENOENT"
+  return errorCode(error) === "ENOENT"
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }

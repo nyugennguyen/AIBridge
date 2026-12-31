@@ -86,7 +86,11 @@ export function relaunchRefusal(job: JobRecord, config: BridgeConfig): string | 
   let needsApproval: boolean
   // Optional chaining: a hand-built config object (tests, embedders) may predate the field.
   const effectiveRuntime = effectiveRuntimeKind(config, trigger.project_dir)
-  if (effectiveRuntime === "claude" || effectiveRuntime === "codex" || effectiveRuntime === "opencode") {
+  if (
+    effectiveRuntime === "claude" ||
+    effectiveRuntime === "codex" ||
+    (effectiveRuntime === "opencode" && config.bridge.ingress_mode !== "router")
+  ) {
     const decision = authorizeRuntimeCapability(config, trigger, effectiveRuntime)
     if (!decision.ok) return decision.body.error
     needsApproval = decision.approvalRequired

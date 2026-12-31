@@ -418,4 +418,59 @@ describe("POST /jobs/events & StatusEventPusher (3.3-E4-T3, ADR 0018)", () => {
       expect(winner.last_event_summary).toBe("finished ok")
     }
   })
+
+  it("rejects cross-peer spoof on POST /jobs/events with 403 peer_mismatch without mutating ledger", async () => {
+    const h = await makeSignedHarness()
+    const otherKey = await loadOrCreateNodeKey(join(h.root, "other-worker"))
+    await h.orchPeers.pairPeer({
+      agentId: "other-worker",
+      key: publicNodeKeyOf(otherKey),
+      enrollmentId: "enr-other",
+      displayName: "other-worker",
+      now: Date.now(),
+    })
+    h.orchConfig.security.allowed_sources.push({
+      source_agent_id: "other-worker",
+      capabilities: [],
+      requires_plan_approval: [],
+    })
+    await h.orchLedger.recordDispatch({ job_id: "job_owned", peer: "worker-node", status: "running" })
+
+    const spoofBody = {
+      job_id: "job_owned",
+      seq: 1,
+      kind: "result",
+      source_agent_id: "other-worker",
+      target_agent_id: "orch-node",
+      status: "failed",
+      error: "spoofed",
+      occurred_at: "2026-12-26T00:00:05.000Z",
+    }
+    const res = await h.app.inject({
+      method: "POST",
+      url: "/jobs/events",
+      headers: {
+        authorization: `Bearer ${TOKEN}`,
+        "content-type": "application/json",
+        ...signedRequestHeaders({
+          key: otherKey,
+          agentId: "other-worker",
+          method: "POST",
+          url: "http://127.0.0.1:8787/jobs/events",
+          body: spoofBody,
+          now: Date.now(),
+        }),
+      },
+      payload: spoofBody,
+    })
+    expect(res.statusCode).toBe(403)
+    expect(res.json()).toEqual({
+      code: "peer_mismatch",
+      error: "Event source does not match dispatched peer",
+    })
+    const entry = await h.orchLedger.get("job_owned")
+    expect(entry?.last_status).toBe("running")
+    expect(entry?.last_event_seq).toBe(0)
+    expect(entry?.error).toBeUndefined()
+  })
 })

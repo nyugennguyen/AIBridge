@@ -252,6 +252,9 @@ describe("CodexDriver (3.3-E2-T5, codex-cli 0.180.0)", () => {
     if (!launched.ok) return
     await new Promise((r) => setTimeout(r, 10))
 
+    const firstProc = spawns[0]!.proc
+    firstProc.emit("exit", 0, null)
+
     const prompted = await adapter.prompt(launched.value, {
       schemaVersion: 1,
       operation: { ...req.operation, commandId: "prompt-1" as typeof req.operation.commandId },
@@ -261,5 +264,54 @@ describe("CodexDriver (3.3-E2-T5, codex-cli 0.180.0)", () => {
     expect(spawns[0]!.proc.stdinWrites).toBe("")
     expect(spawns).toHaveLength(2)
     expect(spawns[1]!.args).toEqual(expect.arrayContaining(["exec", "resume", "--json", "--ignore-user-config", "--ignore-rules", "thr-resume-1", "Follow up question"]))
+  })
+
+  it("excludes CODEX_HOME from providerSecrets and redacts input.knownSecrets without redacting CODEX_HOME", async () => {
+    const codexHome = "/home/worker/.codex-profile"
+    const apiKey = "sk-openai-driver-secret-123456"
+    const jobSecret = "job-scoped-secret-value-987654"
+    const cfg = codexConfig({ inspect: { codex: { sandbox: "read-only" } } })
+    const jobs = new JobManager(new InMemoryJobStore())
+    const driver = createCodexDriver({
+      config: cfg,
+      nodeId: "test-vps",
+      pollIntervalMs: 1,
+      adapterOptions: {
+        env: {
+          PATH: "/usr/bin",
+          CODEX_HOME: codexHome,
+          OPENAI_API_KEY: apiKey,
+          CODEX_API_KEY: "sk-codex-driver-secret-123456",
+        },
+        spawn: () => {
+          const proc = new FakeCodexProcess()
+          setTimeout(() => {
+            proc.stderr.write(`home=${codexHome} key=${apiKey} job=${jobSecret.slice(0, 10)}`)
+            proc.stderr.write(`${jobSecret.slice(10)}`)
+            proc.emit("exit", 1, null)
+          }, 5)
+          return proc
+        },
+      },
+    })
+
+    expect(driver.providerSecrets).toContain(apiKey)
+    expect(driver.providerSecrets).toContain("sk-codex-driver-secret-123456")
+    expect(driver.providerSecrets).not.toContain(codexHome)
+
+    const runner = new JobRunner({
+      config: cfg,
+      jobManager: jobs,
+      reportTerminalJob: async () => undefined,
+      knownSecrets: [jobSecret],
+      driver,
+    })
+
+    const j = await jobs.createJob(validTrigger({ job_id: "codex_home_keep", capability: "inspect" }) as JobRecord["trigger"])
+    const terminal = await runner.monitor(await runner.start(j))
+    expect(terminal?.status).toBe("failed")
+    expect(terminal?.runtimeResult?.summary).toContain(codexHome)
+    expect(terminal?.runtimeResult?.summary).not.toContain(apiKey)
+    expect(terminal?.runtimeResult?.summary).not.toContain(jobSecret)
   })
 })

@@ -217,7 +217,7 @@ describe("request_signing wiring", () => {
   })
 
   it("rejects request_signing with ingress_mode router in the schema", () => {
-    const config = testConfig()
+    const { capability_profiles: _profiles, ...config } = testConfig()
     for (const mode of ["optional", "required"] as const) {
       const result = bridgeConfigSchema.safeParse({ ...config, bridge: { ...config.bridge, ingress_mode: "router" }, security: { ...config.security, request_signing: mode } })
       expect(result.success).toBe(false)

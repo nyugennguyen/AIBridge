@@ -39,8 +39,9 @@ export function registerReportRoute(app: FastifyInstance, dependencies: AppDepen
 
     // Persist report durably in requester's dispatch ledger BEFORE 202 (ADR 0018, §3.3 inv 4).
     let ledgerEntry: DispatchLedgerEntry | undefined
+    let shouldWakeOnReport = false
     if (dependencies.dispatchLedger !== undefined) {
-      ledgerEntry = await dependencies.dispatchLedger.applyReport({
+      const reportInput = {
         job_id: report.job_id,
         peer: report.source_agent_id,
         status: report.status,
@@ -50,7 +51,32 @@ export function registerReportRoute(app: FastifyInstance, dependencies: AppDepen
         started_at: report.started_at,
         completed_at: report.completed_at,
         ...(report.sha !== undefined ? { sha: report.sha } : {}),
-      })
+      }
+      if (dependencies.dispatchLedger.applyReportChecked !== undefined) {
+        const result = await dependencies.dispatchLedger.applyReportChecked(reportInput)
+        if (result.mismatch) {
+          return reply.code(403).send({
+            code: "peer_mismatch",
+            error: "Report source does not match dispatched peer",
+          })
+        }
+        ledgerEntry = result.entry
+        shouldWakeOnReport = result.applied && !result.created
+      } else {
+        ledgerEntry = await dependencies.dispatchLedger.applyReport(reportInput)
+        shouldWakeOnReport = true
+      }
+    }
+
+    if (shouldWakeOnReport && ledgerEntry !== undefined && dependencies.onReportApplied !== undefined) {
+      try {
+        await dependencies.onReportApplied(ledgerEntry, report)
+      } catch (error) {
+        dependencies.log?.(
+          "warn",
+          `onReportApplied failed for job ${report.job_id}: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
     }
 
     if (dependencies.memoryRepository !== undefined) {

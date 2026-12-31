@@ -27,7 +27,7 @@ describe("M7.4 ingress_mode flag and shadow mode", () => {
   })
 
   it("bridge.ingress_mode accepts 'router'", () => {
-    const config = testConfig()
+    const { capability_profiles: _profiles, ...config } = testConfig()
     config.bridge.ingress_mode = "router"
     const parsed = bridgeConfigSchema.parse(config)
     expect(parsed.bridge.ingress_mode).toBe("router")

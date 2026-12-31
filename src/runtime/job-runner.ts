@@ -349,10 +349,12 @@ export class JobRunner {
         startedAtMs: startedAt,
       }
     } catch (error) {
-      // Past the marker the job may have done something: fail it now with the
-      // launch error and report it, rather than leave it `accepted`. The slot
-      // is released only after the terminal write, so the sweep never sees
-      // the job both inactive and unfinished.
+      // Past the marker the job may have done something: terminate any launched
+      // driver before releasing the worktree, then fail and report the job.
+      if (active.driverRun !== undefined) {
+        await active.driverRun.terminate().catch(() => undefined)
+        active.driverRun = undefined
+      }
       const fallback = this.#findDriver(job)?.launchFailureFallbackMessage ?? "Job launch failed"
       const message = error instanceof Error ? error.message : fallback
       const failed = await this.#jobManager.markFailed(job.id, message, undefined, { maxLength: MAX_ERROR_LENGTH }).catch(() => undefined)
@@ -385,13 +387,15 @@ export class JobRunner {
    * `reason` and reported by its own monitor.
    */
   async stopAll(reason: string = STOPPED_BY_OPERATOR, waitMs = 15_000): Promise<string[]> {
-    const stopped: ActiveJob[] = []
-    for (const active of this.#active.values()) {
-      if (active.stopReason !== undefined) continue
-      stopped.push(active)
-      await this.#requestStop(active, reason)
-    }
-    const settled = Promise.all(stopped.map((active) => active.done ?? Promise.resolve()))
+    const allActive = [...this.#active.values()]
+    const stopped = allActive.filter((active) => active.stopReason === undefined)
+    await Promise.allSettled(stopped.map((active) => this.#requestStop(active, reason)))
+    const settled = Promise.allSettled(
+      allActive.map(async (active) => {
+        await (active.done ?? active.released)
+        await active.done
+      }),
+    )
     let timer: ReturnType<typeof setTimeout> | undefined
     await Promise.race([settled, new Promise((done) => (timer = setTimeout(done, waitMs)))])
     if (timer !== undefined) clearTimeout(timer)
@@ -520,11 +524,15 @@ export class JobRunner {
         summary: `Script ${profile.script} exited 0 in ${last?.duration_ms ?? 0} ms.${last?.stdout_tail ? `\n\n${last.stdout_tail}` : ""}`,
         findings: [],
       }
+    } else if (launch.driverRun !== undefined) {
+      main = await this.#awaitDriver(launch.driverRun, active)
     } else {
-      const remainingSeconds = Math.max(1, Math.ceil((deadline - this.#clock()) / 1000))
-      const handle =
-        launch.driverRun ??
-        (await this.#launchDriver(job, profile, launch.cwd, active, remainingSeconds, deadline, true))
+      const remainingMs = deadline - this.#clock()
+      if (remainingMs <= 0) {
+        return { state: "timed_out", summary: "Job timed out before runtime launch", findings: [] }
+      }
+      const remainingSeconds = Math.max(1, Math.ceil(remainingMs / 1000))
+      const handle = await this.#launchDriver(job, profile, launch.cwd, active, remainingSeconds, deadline, true)
       main = await this.#awaitDriver(handle, active)
     }
     if (main.state !== "completed") return main
@@ -660,10 +668,16 @@ export class JobRunner {
       getStopReason: () => active.stopReason,
     })
     active.driverRun = handle
-    if (handle.runtimeSessionId !== undefined) {
-      await this.#jobManager.attachRuntimeSession(job.id, driver.kind, handle.runtimeSessionId)
+    try {
+      if (handle.runtimeSessionId !== undefined) {
+        await this.#jobManager.attachRuntimeSession(job.id, driver.kind, handle.runtimeSessionId)
+      }
+      if (markRunning) await this.#jobManager.markRunning(job.id)
+    } catch (error) {
+      await handle.terminate().catch(() => undefined)
+      active.driverRun = undefined
+      throw error
     }
-    if (markRunning) await this.#jobManager.markRunning(job.id)
     if (active.stopReason !== undefined) {
       await handle.terminate().catch(() => undefined)
     }

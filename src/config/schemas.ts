@@ -216,7 +216,13 @@ export function authorizeCapabilityForRuntime(
   } else if (runtimeKind === "codex" && profile.codex !== undefined) {
     return { ok: true, profile }
   } else if (runtimeKind === "opencode" && profile.opencode !== undefined) {
-    return { ok: true, profile }
+    const oc = profile.opencode
+    const hasOpencodePolicy =
+      oc.agent !== undefined ||
+      oc.allow_tools !== undefined ||
+      oc.deny_tools !== undefined ||
+      oc.permissions !== undefined
+    if (hasOpencodePolicy) return { ok: true, profile }
   }
   return {
     ok: false,
@@ -334,6 +340,11 @@ export const bridgeConfigSchema = z.object({
     plan_annotator_enabled: z.boolean(),
     require_approval_for: z.array(z.string().min(1)),
   }),
+  wake: z.object({
+    codex_resume_enabled: z.boolean().optional(),
+    opencode_base_url: z.string().url().optional(),
+    opencode_password_env: z.string().min(1).optional(),
+  }).optional(),
 }).superRefine((config, ctx) => {
   const acceptsJobs = resolveAcceptJobs(config)
   const usesOpencode =
@@ -366,6 +377,19 @@ export const bridgeConfigSchema = z.object({
       code: "custom",
       path: ["bridge", "ingress_mode"],
       message: 'projects[].runtime overrides are only supported with bridge.ingress_mode "engine".',
+    })
+  }
+  if (
+    config.bridge.ingress_mode === "router" &&
+    config.capability_profiles !== undefined &&
+    Object.keys(config.capability_profiles).length > 0
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["bridge", "ingress_mode"],
+      message:
+        'capability_profiles are only supported with bridge.ingress_mode "engine": ' +
+        "the router drain loop does not enforce capability profiles.",
     })
   }
   const requestSigning = config.security.request_signing ?? "off"

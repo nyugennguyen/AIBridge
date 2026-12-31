@@ -22,7 +22,7 @@ import type { PairingAcceptor } from "../pairing/service.js"
 import type { RepoWorkspaceManager } from "../runtime/repo-workspace.js"
 import { InMemoryApprovalLedger, type ApprovalLedger } from "../jobs/approval-ledger.js"
 import type { DispatchLedger, DispatchLedgerEntry } from "../jobs/dispatch-ledger.js"
-import type { JobStatusEvent } from "../config/types.js"
+import type { JobStatusEvent, ReportCallback } from "../config/types.js"
 import type { MemoryRepository } from "../memory/ports.js"
 import type { InstalledRuntimeSummary } from "../runtime/discovery.js"
 import { registerOperatorRoutes } from "./routes/operator.js"
@@ -117,6 +117,8 @@ export interface AppDependencies {
   readonly memoryRepository?: MemoryRepository
   /** Optional hook invoked after a pushed `/jobs/events` status event mutates the dispatch ledger. */
   readonly onDispatchEventApplied?: (entry: DispatchLedgerEntry, event: JobStatusEvent) => Promise<void> | void
+  /** Optional hook invoked after `/report` updates the dispatch ledger. */
+  readonly onReportApplied?: (entry: DispatchLedgerEntry, report: ReportCallback) => Promise<void> | void
   /** Delivers the report of a job an operator ended (reject / expiry). Defaults to one built from `callbackReporter`. */
   reportTerminalJob?: (job: JobRecord) => Promise<void>
   /** The profile this bridge serves; only used to print an exact `aibr approve` hint. */

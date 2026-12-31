@@ -50,8 +50,8 @@ export function testConfig(): BridgeConfig {
     },
     permissions: { default_response: "reject", allow_tools: ["read"], require_plan_approval_for_tools: ["bash"] },
     capability_profiles: {
-      testing: { requires_approval: false, opencode: {} },
-      deployment: { requires_approval: false, opencode: {} },
+      testing: { requires_approval: false, opencode: { allow_tools: ["read"] } },
+      deployment: { requires_approval: false, opencode: { allow_tools: ["read"] } },
     },
     projects: [{ id: "app", path: "/srv/apps/app", capabilities: ["testing"] }],
     agents: [{ id: "dev-main", url: "http://dev-main.tailnet:8787", capabilities: ["development"] }],

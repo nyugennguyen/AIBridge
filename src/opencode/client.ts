@@ -73,24 +73,34 @@ export class SdkOpencodeClientAdapter implements OpencodeClient {
     throw new Error("OpenCode event subscription did not return a stream")
   }
 
-  async getSessionStatus(sessionId: string): Promise<SessionStatus> {
+  async getSessionStatus(sessionId: string, directory?: string): Promise<SessionStatus> {
     try {
-      const statusRes = await (this.client.session as unknown as { status?: () => Promise<{ data?: Record<string, { type?: SessionStatus }> }> }).status?.()
+      const statusRes = await (
+        this.client.session as unknown as {
+          status?: (params?: { directory?: string }) => Promise<{ data?: Record<string, { type?: SessionStatus }> }>
+        }
+      ).status?.(directory !== undefined ? { directory } : undefined)
       if (statusRes?.data !== undefined) {
         const state = statusRes.data[sessionId]
-        return state?.type ?? "idle"
+        return state?.type ?? "unknown"
       }
     } catch {
       // fallback to session.get
     }
-    const response = await this.client.session.get({ sessionID: sessionId }, { throwOnError: true })
+    const response = await this.client.session.get(
+      { sessionID: sessionId, ...(directory !== undefined ? { directory } : {}) },
+      { throwOnError: true },
+    )
     const data = response.data as { status?: { type?: SessionStatus } }
-    return data.status?.type ?? "idle"
+    return data.status?.type ?? "unknown"
   }
 
-  async getSessionUsage(sessionId: string): Promise<OpencodeSessionUsage | undefined> {
+  async getSessionUsage(sessionId: string, directory?: string): Promise<OpencodeSessionUsage | undefined> {
     try {
-      const response = await this.client.session.get({ sessionID: sessionId }, { throwOnError: true })
+      const response = await this.client.session.get(
+        { sessionID: sessionId, ...(directory !== undefined ? { directory } : {}) },
+        { throwOnError: true },
+      )
       const data = response.data as {
         cost?: unknown
         tokens?: { input?: unknown; output?: unknown; reasoning?: unknown }
@@ -115,12 +125,23 @@ export class SdkOpencodeClientAdapter implements OpencodeClient {
     }
   }
 
-  async replyPermission(_sessionId: string, permissionId: string, response: PermissionDecision): Promise<void> {
-    await this.client.permission.reply({ requestID: permissionId, reply: response }, { throwOnError: true })
+  async replyPermission(
+    _sessionId: string,
+    permissionId: string,
+    response: PermissionDecision,
+    directory?: string,
+  ): Promise<void> {
+    await this.client.permission.reply(
+      { requestID: permissionId, reply: response, ...(directory !== undefined ? { directory } : {}) },
+      { throwOnError: true },
+    )
   }
 
-  async abortSession(sessionId: string): Promise<void> {
-    await this.client.session.abort({ sessionID: sessionId }, { throwOnError: true })
+  async abortSession(sessionId: string, directory?: string): Promise<void> {
+    await this.client.session.abort(
+      { sessionID: sessionId, ...(directory !== undefined ? { directory } : {}) },
+      { throwOnError: true },
+    )
   }
 
   private headers(): HeadersInit | undefined {

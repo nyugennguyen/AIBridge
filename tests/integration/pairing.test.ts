@@ -71,7 +71,7 @@ async function setup() {
   await writeConfig(workerConfigPath, worker as unknown as Record<string, unknown>)
 
   const orch: BridgeConfig = { ...testConfig(), agent_id: "orch", role: "orchestrator", agents: [] }
-  orch.bridge = { ...orch.bridge, public_url: "http://orch.tailnet:8787" }
+  orch.bridge = { ...orch.bridge, public_url: "http://100.64.0.2:8787" }
   orch.security = { auth_mode: "bearer-token", allowed_sources: [] }
   await writeConfig(orchConfigPath, orch as unknown as Record<string, unknown>)
 
@@ -133,7 +133,7 @@ describe("aibr enroll: issue -> join -> dispatch -> revoke", () => {
     expect(workerSaved.security.allowed_sources).toContainEqual({ source_agent_id: "orch", capabilities: ["testing"], requires_plan_approval: [] })
     expect(s.live.security.allowed_sources.map((x) => x.source_agent_id)).toContain("orch")
     // Two-way enrollment (3.3.0): joiner always sends callback_url so the worker can deliver /report and events.
-    expect(workerSaved.agents).toEqual([{ id: "orch", url: "http://orch.tailnet:8787", capabilities: [] }])
+    expect(workerSaved.agents).toEqual([{ id: "orch", url: "http://100.64.0.2:8787", capabilities: [] }])
 
     // Orchestrator: agents[] for the worker, report-only allowed_sources[] (no trigger capabilities), token stored 0600, both sides pinned.
     const orchSaved = bridgeConfigSchema.parse(await readConfig(s.orchConfigPath))
@@ -255,6 +255,49 @@ describe("aibr enroll: issue -> join -> dispatch -> revoke", () => {
     }
     expect(statuses.slice(0, 5).every((code) => code === 400)).toBe(true)
     expect(statuses.slice(5)).toEqual([429, 429])
+  })
+
+  it("rejects file://, non-tailnet, and worker-own callback_url origins BEFORE consuming the pairing code", async () => {
+    const s = await setup()
+    s.live.opencode = {
+      base_url: "http://127.0.0.1:4096",
+      server_port: 4096,
+      username: "opencode",
+      password_env: "OPENCODE_SERVER_PASSWORD",
+    }
+    const code = await issueCode(s.workerEnv)
+    const workerOrigin = new URL(s.live.bridge.public_url).origin
+    const badCallbacks = [
+      "file:///etc/passwd",
+      "http://evil.example:8787/report",
+      "http://127.0.0.1:4096/session",
+      `${workerOrigin}/report`,
+    ]
+
+    for (const badCallback of badCallbacks) {
+      await writeConfig(s.orchConfigPath, {
+        ...(await readConfig(s.orchConfigPath))!,
+        bridge: { host: "127.0.0.1", port: 8787, public_url: badCallback, ingress_mode: "engine" },
+      })
+      const out: string[] = []
+      const exitCode = await runEnrollCommand(
+        ["join", code, "--profile", "o"],
+        cliDeps(s.orchEnv, viaApp(s.app), out),
+      )
+      expect(exitCode).toBe(1)
+      expect(out.join("")).toMatch(/callback_url|Invalid pairing request/)
+    }
+
+    // Pairing code must still be unused and succeed with a valid Tailscale callback URL.
+    await writeConfig(s.orchConfigPath, {
+      ...(await readConfig(s.orchConfigPath))!,
+      bridge: { host: "100.64.0.2", port: 8787, public_url: "http://100.64.0.2:8787", ingress_mode: "engine" },
+    })
+    const okOut: string[] = []
+    expect(
+      await runEnrollCommand(["join", code, "--profile", "o"], cliDeps(s.orchEnv, viaApp(s.app), okOut)),
+    ).toBe(0)
+    expect(okOut.join("")).toContain("Paired with test-vps")
   })
 })
 

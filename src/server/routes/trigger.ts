@@ -111,6 +111,18 @@ async function handleRunnerTrigger(
   if (trigger.ref !== undefined && trigger.repo === undefined) {
     return reply.code(400).send({ error: "ref requires repo", code: "ref_requires_repo" })
   }
+  if (
+    (effectiveRuntime === "opencode" || effectiveRuntime === "codex") &&
+    decision.profile.script === undefined &&
+    dependencies.config.repositories !== undefined &&
+    Object.keys(dependencies.config.repositories).length > 0 &&
+    trigger.repo === undefined
+  ) {
+    return reply.code(400).send({
+      error: "repo is required for worktree-isolated runtimes when repositories are configured",
+      code: "repo_required",
+    })
+  }
 
   const localDependencyIds = dependencyReferences.filter((dependency): dependency is string => typeof dependency === "string")
   const hasRemoteDependencies = localDependencyIds.length !== dependencyReferences.length

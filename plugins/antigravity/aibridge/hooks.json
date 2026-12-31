@@ -7,5 +7,21 @@
         "timeout": 5
       }
     ]
+  },
+  "aibridge-wake": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "aibr mcp pre-invocation 2>/dev/null || true",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "type": "command",
+        "command": "aibr mcp post-tool-use 2>/dev/null || true",
+        "timeout": 5
+      }
+    ]
   }
 }

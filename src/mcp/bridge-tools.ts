@@ -19,6 +19,7 @@ import { bridgeConfigSchema } from "../config/schemas.js"
 import { resolveProfilePaths, validateProfileName, type ProfilePaths } from "../host/paths.js"
 import { prepareSignedRequest } from "./signed-http.js"
 import { FileDispatchLedger, type DispatchLedger, type DispatchLedgerEntry, type DispatchStatus } from "../jobs/dispatch-ledger.js"
+import { displayStateForStatus } from "../jobs/display-state.js"
 import { PING_CAPABILITY } from "../jobs/ping.js"
 import type { PongInfo } from "../jobs/types.js"
 
@@ -126,7 +127,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: "bridge_dispatch",
     description:
-      "Send a task to a remote worker node (POST /trigger). Returns a job_id immediately; the work runs asynchronously. Push your branch first and put the branch and commit sha in the prompt. Prefer capability `investigate` (read-only) unless the user wants changes. Then poll with bridge_await.",
+      "Send a task to a remote worker node (POST /trigger). Returns a job_id immediately; the work runs asynchronously. Push your branch first and put the branch and commit sha in the prompt. Prefer capability `investigate` (read-only) unless the user wants changes. Prefer waiting for the wake notification when your host harness supports wake notifications; use `bridge_await` as the universal synchronous fallback when wake is unavailable or not yet received.",
     inputSchema: {
       type: "object",
       properties: {
@@ -135,6 +136,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         project_dir: { type: "string", description: "Project directory on the worker (must be allowlisted there)." },
         prompt: { type: "string", description: "Self-contained task description including branch and sha." },
         timeout_seconds: { type: "integer", minimum: 1, description: "Worker-side job timeout. Default 900." },
+        orchestrator_session_id: { type: "string", description: "Optional non-authoritative session identifier for wake routing only." },
       },
       required: ["target", "capability", "project_dir", "prompt"],
       additionalProperties: false,
@@ -148,13 +150,13 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: "bridge_result",
     description:
-      "Get the outcome of a job: status plus summary and findings when the worker reported them. Call after bridge_await reports a final status. A failed job whose error starts with \"interrupted: bridge restarted\" was cut off when the worker's bridge restarted: it may have partly run (changed files, run commands) and is never retried automatically, so check its effects and decide whether to dispatch it again. An error starting with \"not relaunched after restart\" means the job never started (the reason follows); dispatching it again is safe if it is still wanted.",
+      "Get the outcome of a job: status plus summary and findings when the worker reported them. Call after a wake notification or `bridge_await` reports a final status. A failed job whose error starts with \"interrupted: bridge restarted\" was cut off when the worker's bridge restarted: it may have partly run (changed files, run commands) and is never retried automatically, so check its effects and decide whether to dispatch it again. An error starting with \"not relaunched after restart\" means the job never started (the reason follows); dispatching it again is safe if it is still wanted.",
     inputSchema: jobSchema(),
   },
   {
     name: "bridge_await",
     description:
-      "Wait for a job to reach a final status, polling every 2 s for up to timeout_s (max 120, default 60). If it is still running, returns still_running=true: call bridge_await again.",
+      "Universal synchronous fallback when wake notifications are unavailable or not yet received. Wait for a job to reach a final status, polling every 2 s for up to timeout_s (max 120, default 60). Returns immediately on awaiting_approval. If it is still running, returns still_running=true: call bridge_await again.",
     inputSchema: {
       type: "object",
       properties: {
@@ -169,7 +171,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: "bridge_events",
     description:
-      "Read what a dispatched job has done so far, in order: status changes, messages, tool use and the final result (secrets are redacted on the worker). Returns one page of events and `next`; pass `next` back as `after` to read on. `final: true` means the job has ended and this page reaches its last event, so there is nothing more to read; `final: false` with an ended `status` means read on. Use it to follow a long job between bridge_await calls or to see why a job failed.",
+      "Read what a dispatched job has done so far, in order: status changes, messages, tool use and the final result (secrets are redacted on the worker). Returns one page of events and `next`; pass `next` back as `after` to read on. `final: true` means the job has ended and this page reaches its last event, so there is nothing more to read; `final: false` with an ended `status` means read on. Can be called while waiting for a wake notification or between `bridge_await` calls to follow a long job or see why a job failed.",
     inputSchema: {
       type: "object",
       properties: {
@@ -393,6 +395,11 @@ export class BridgeTools {
     if (typeof timeout !== "number" || !Number.isInteger(timeout) || timeout <= 0) {
       throw new ToolError("timeout_seconds must be a positive integer.", "invalid_argument")
     }
+    const rawSessionId = args.orchestrator_session_id
+    if (rawSessionId !== undefined && typeof rawSessionId !== "string") {
+      throw new ToolError("orchestrator_session_id must be a string.", "invalid_argument")
+    }
+    const explicitSessionId = typeof rawSessionId === "string" && rawSessionId.trim() !== "" ? rawSessionId.trim() : undefined
     const profile = await this.loadProfile()
     const peer = this.findPeer(profile, target)
     if (!peer.capabilities.includes(capability)) {
@@ -422,7 +429,7 @@ export class BridgeTools {
     if (!response.ok) throw dispatchError(response.status, payload)
     const returnedId = typeof payload.job_id === "string" ? payload.job_id : jobId
     const dispatchStatus = (typeof payload.status === "string" ? payload.status : "accepted") as DispatchStatus
-    await this.recordDispatch(profile, returnedId, target, projectDir, capability, dispatchStatus)
+    await this.recordDispatch(profile, returnedId, target, projectDir, capability, dispatchStatus, explicitSessionId)
     return {
       job_id: returnedId,
       target,
@@ -454,10 +461,12 @@ export class BridgeTools {
     const ledger = this.ledgerFor(profile)
     const existing = await ledger.get(jobId).catch(() => undefined)
     if (existing !== undefined && (TERMINAL_STATUSES.has(existing.last_status) || existing.last_status === "worker_lost")) {
+      const ds = displayStateForStatus(existing.last_status, existing.error)
       return {
         job_id: jobId,
         target: existing.peer,
         status: existing.last_status,
+        ...(ds !== undefined ? { display_state: ds } : {}),
         final: true,
         ...(existing.error !== undefined ? { error: existing.error } : {}),
         updated_at: existing.updated_at,
@@ -476,21 +485,27 @@ export class BridgeTools {
         })
         .catch(() => undefined)
     }
+    const error = typeof job.error === "string" ? job.error : undefined
+    const ds = displayStateForStatus(job.status, error)
     return {
       job_id: jobId,
       target,
       status: job.status,
+      ...(ds !== undefined ? { display_state: ds } : {}),
       final: typeof job.status === "string" && TERMINAL_STATUSES.has(job.status),
-      ...(typeof job.error === "string" ? { error: job.error } : {}),
+      ...(error !== undefined ? { error } : {}),
       updated_at: job.updatedAt,
     }
   }
 
   private shapeResult(jobId: string, target: string, job: Record<string, unknown>): Record<string, unknown> {
+    const error = typeof job.error === "string" ? job.error : undefined
+    const ds = displayStateForStatus(job.status, error)
     const out: Record<string, unknown> = {
       job_id: jobId,
       target,
       status: job.status,
+      ...(ds !== undefined ? { display_state: ds } : {}),
       final: typeof job.status === "string" && TERMINAL_STATUSES.has(job.status),
     }
     for (const key of ["summary", "findings", "artifacts", "error", "started_at", "finished_at"]) {
@@ -543,13 +558,28 @@ export class BridgeTools {
       const job = await this.fetchJob(jobId, target)
       const status = typeof job.status === "string" ? job.status : "unknown"
       if (TERMINAL_STATUSES.has(status)) return { ...this.shapeResult(jobId, target, job), still_running: false }
+      const ds = displayStateForStatus(status, typeof job.error === "string" ? job.error : undefined)
       // Not final, but waiting on a human: polling longer will not change it.
       if (status === "awaiting_approval") {
-        return { job_id: jobId, target, status, still_running: true, message: awaitingApprovalHint(jobId, target, undefined) }
+        return {
+          job_id: jobId,
+          target,
+          status,
+          ...(ds !== undefined ? { display_state: ds } : {}),
+          still_running: true,
+          message: awaitingApprovalHint(jobId, target, undefined),
+        }
       }
       const remaining = deadline - this.deps.now()
       if (remaining <= 0) {
-        return { job_id: jobId, target, status, still_running: true, message: "Still running. Call bridge_await again." }
+        return {
+          job_id: jobId,
+          target,
+          status,
+          ...(ds !== undefined ? { display_state: ds } : {}),
+          still_running: true,
+          message: "Still running. Call bridge_await again.",
+        }
       }
       await this.deps.sleep(Math.min(POLL_INTERVAL_MS, remaining))
     }
@@ -841,9 +871,10 @@ export class BridgeTools {
     project: string,
     capability: string,
     status: DispatchStatus,
+    explicitSessionId?: string,
   ): Promise<void> {
     try {
-      const sessionId = this.orchestratorSessionId()
+      const sessionId = explicitSessionId ?? this.orchestratorSessionId()
       await this.ledgerFor(profile).recordDispatch({
         job_id: jobId,
         peer: target,

@@ -11,6 +11,7 @@ import { ClaudeCodeRuntimeAdapter, type SpawnFunction } from "./claude-adapter.j
 import { CodexRuntimeAdapter } from "./codex-adapter.js"
 import { DEFAULT_RUNTIME_PROBE_TIMEOUT_MS } from "./constants.js"
 import { OpencodeRuntimeAdapter } from "./opencode-adapter.js"
+import { sanitizeChildProcessEnv } from "./sanitizer.js"
 import {
   agentInstallationSchema,
   nodeContextSchema,
@@ -143,7 +144,7 @@ export class RuntimeDiscoveryService {
       try {
         const { stdout } = await execFileAsync(filePath, args, {
           timeout: timeoutMs,
-          env: this.#env,
+          env: sanitizeChildProcessEnv(this.#env, []),
         })
         return { ok: true, stdout: String(stdout) }
       } catch {

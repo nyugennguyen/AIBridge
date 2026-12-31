@@ -374,7 +374,8 @@ export class IngressDrainer {
     // served by `aibr serve` in engine mode, and nothing here holds a job for
     // `aibr approve`. So a capability this node gates on approval is refused,
     // whatever the caller's `metadata.plan_status` says (ADR 0013).
-    if (approvalRequired(this.#config, trigger)) {
+    const profile = this.#config.capability_profiles?.[trigger.capability]
+    if (approvalRequired(this.#config, trigger, { profileRequiresApproval: profile?.requires_approval })) {
       this.fail(record.job_id, claimToken, "PLAN_APPROVAL_REQUIRED", Date.now())
       return
     }

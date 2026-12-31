@@ -13,6 +13,7 @@ import type { JobRecord } from "../jobs/types.js"
 import { digestDispatchEnvelope, digestJson } from "../orchestration/digest.js"
 import { contractErrorSchema, type Result } from "../orchestration/errors.js"
 import {
+  CODEX_SECRET_ENV_KEYS,
   CodexRuntimeAdapter,
   type CodexLaunchProfile,
   type CodexRunUsage,
@@ -35,7 +36,6 @@ import {
   worktreePathId,
 } from "./job-runner.js"
 import type { RuntimeProcessTracker } from "./process-registry.js"
-import { CODEX_PROVIDER_ENV_KEYS } from "./sanitizer.js"
 import {
   launchAgentRequestSchema,
   type AgentRuntimeEvent,
@@ -246,6 +246,7 @@ export interface CreateCodexDriverOptions {
 export function createCodexDriver(options: CreateCodexDriverOptions): RuntimeDriver {
   const worktrees = new Map<string, string>()
   const launchingDispatches = new Map<string, string>()
+  const launchingKnownSecrets = new Map<string, readonly string[]>()
   const sourceEnv = options.adapterOptions?.env ?? process.env
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
 
@@ -266,6 +267,11 @@ export function createCodexDriver(options: CreateCodexDriverOptions): RuntimeDri
       nodeId: options.nodeId,
       installationId: CODEX_INSTALLATION_ID,
       projects: createCodexProjectResolver(options.config.projects, worktrees),
+      allowedProjectRoots: () => [
+        ...options.config.projects.map((project) => resolve(project.path)),
+        ...worktrees.values(),
+      ],
+      knownSecretsFor: (dispatchId) => launchingKnownSecrets.get(dispatchId),
       launchProfile: options.launchProfileFor ?? defaultLaunchProfileFor,
       ...(options.processTracker !== undefined
         ? {
@@ -316,7 +322,7 @@ export function createCodexDriver(options: CreateCodexDriverOptions): RuntimeDri
 
   return {
     kind: "codex",
-    providerSecrets: CODEX_PROVIDER_ENV_KEYS.map((key) => sourceEnv[key]).filter(
+    providerSecrets: CODEX_SECRET_ENV_KEYS.map((key) => sourceEnv[key]).filter(
       (value): value is string => typeof value === "string",
     ),
     launchFailureFallbackMessage: "Codex launch failed",
@@ -338,11 +344,15 @@ export function createCodexDriver(options: CreateCodexDriverOptions): RuntimeDri
       })
       const dispatchId = request.dispatchEnvelope.dispatchId
       launchingDispatches.set(dispatchId, input.job.id)
+      if (input.knownSecrets !== undefined && input.knownSecrets.length > 0) {
+        launchingKnownSecrets.set(dispatchId, [...input.knownSecrets])
+      }
       let launched: Awaited<ReturnType<CodexRuntimeAdapterPort["launch"]>>
       try {
         launched = await adapter.launch(request)
       } finally {
         launchingDispatches.delete(dispatchId)
+        launchingKnownSecrets.delete(dispatchId)
       }
       if (!launched.ok) throw new Error(`Codex launch failed: ${launched.error.message}`)
       const session = launched.value

@@ -5,6 +5,8 @@ import { FileApprovalLedger } from "./jobs/approval-ledger.js"
 import { FileDispatchLedger } from "./jobs/dispatch-ledger.js"
 import { DEFAULT_WORKER_LOST_SECONDS, startWorkerLostWatchdog } from "./jobs/worker-lost-watchdog.js"
 import { createProjectMemoryRepository } from "./memory/handoff-writer.js"
+import { createWakeDispatcher } from "./wake/dispatcher.js"
+import { WakeOutboxStore } from "./wake/outbox.js"
 import { assertOrchestratorBindSafe } from "./security/bind-policy.js"
 import { createApp, type AppDependencies } from "./server/app.js"
 import type { FastifyInstance } from "fastify"
@@ -78,6 +80,8 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
   let appDependencies: AppDependencies
   const dispatchLedger = new FileDispatchLedger(options.stateDir)
   const memoryRepository = createProjectMemoryRepository(options.stateDir)
+  const wakeOutbox = new WakeOutboxStore(join(options.stateDir, "wake_outbox.db"))
+  let wakeDispatcher: ReturnType<typeof createWakeDispatcher>
   try {
     assertOrchestratorBindSafe(runtime.config)
 
@@ -112,6 +116,13 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
           })
         : undefined
 
+    wakeDispatcher = createWakeDispatcher({
+      stateDir: options.stateDir,
+      config: runtime.config,
+      outbox: wakeOutbox,
+      ...(options.log !== undefined ? { logger: options.log } : {}),
+    })
+
     appDependencies = {
       requestIdentity,
       ...(pairing !== undefined ? { pairing } : {}),
@@ -135,6 +146,8 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
       // Approval requests, operator decisions and kill-switch use (ADR 0013).
       approvalLedger: new FileApprovalLedger(join(options.stateDir, "approvals.jsonl")),
       dispatchLedger,
+      onDispatchEventApplied: (entry, event) => wakeDispatcher.enqueueFromEvent(entry, event),
+      onReportApplied: (entry, report) => wakeDispatcher.enqueueFromReport(entry, report),
       memoryRepository,
       installedRuntimes: runtime.installedRuntimes,
       reportTerminalJob: runtime.reportTerminalJob,
@@ -144,6 +157,7 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
     }
     app = createApp(appDependencies)
   } catch (error) {
+    wakeOutbox.close()
     runtime.eventStore?.close()
     throw error
   }
@@ -206,13 +220,17 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
       void runtime.reportTerminalJob(job)
     }
   }
+  const stopWakeDispatcher = wakeDispatcher.start()
   const stopWatchdog = startWorkerLostWatchdog({
     ledger: dispatchLedger,
     thresholdMs: (runtime.config.timeouts.worker_lost_seconds ?? DEFAULT_WORKER_LOST_SECONDS) * 1000,
+    onWorkerLost: (entry) => wakeDispatcher.enqueueFromWorkerLost(entry),
     ...(options.log !== undefined ? { logger: options.log } : {}),
   })
   app.addHook("onClose", async () => {
     stopWatchdog()
+    stopWakeDispatcher()
+    wakeOutbox.close()
   })
 
   for (const job of callbackRetries) {

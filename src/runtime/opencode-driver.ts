@@ -10,7 +10,6 @@
  */
 import type { BridgeConfig } from "../config/types.js"
 import type { JobEventInput } from "../jobs/events.js"
-import { StaticPermissionPolicy } from "../opencode/permissions.js"
 import type {
   OpencodeClient,
   OpencodeEvent,
@@ -45,6 +44,32 @@ export interface OpencodeLaunchPolicy {
   readonly permissionPolicy: PermissionPolicy
 }
 
+function globMatch(pattern: string, value: string): boolean {
+  if (pattern === "*") return true
+  if (!pattern.includes("*")) return pattern === value
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")
+  return new RegExp(`^${escaped}$`).test(value)
+}
+
+function extractPermissionPatterns(props: Record<string, unknown> | undefined): string[] {
+  if (!props) return []
+  const patterns: string[] = []
+  if (Array.isArray(props.patterns)) {
+    for (const item of props.patterns) {
+      if (typeof item === "string" && item.length > 0) patterns.push(item)
+    }
+  }
+  if (patterns.length === 0) {
+    const metadata = props.metadata as Record<string, unknown> | undefined
+    if (typeof metadata?.pattern === "string" && metadata.pattern.length > 0) {
+      patterns.push(metadata.pattern)
+    } else if (typeof props.pattern === "string" && props.pattern.length > 0) {
+      patterns.push(props.pattern)
+    }
+  }
+  return patterns
+}
+
 /**
  * Translates `capability_profiles.<name>.opencode` into session permissions,
  * tool booleans, and runtime SSE permission policy. Fails closed when the
@@ -58,8 +83,10 @@ export function buildOpencodeLaunchPolicy(config: BridgeConfig, profileName: str
     throw new Error(`Capability "${profileName}" has no "opencode" section; refusing to run unrestricted (ADR 0020).`)
   }
 
+  // Strip any caller-supplied external_directory rule before enforcing our mandatory deny rule.
+  const profileRules = (section.permissions ?? []).filter((rule) => rule.permission !== "external_directory")
   const permissions: OpencodePermissionRule[] = [
-    ...(section.permissions ?? []).map((rule) => ({
+    ...profileRules.map((rule) => ({
       permission: rule.permission,
       pattern: rule.pattern,
       action: rule.action,
@@ -73,22 +100,31 @@ export function buildOpencodeLaunchPolicy(config: BridgeConfig, profileName: str
   for (const name of section.deny_tools ?? []) tools[name] = false
   const hasTools = Object.keys(tools).length > 0
 
-  const basePolicy = new StaticPermissionPolicy(config.permissions)
   const deniedTools = new Set(section.deny_tools ?? [])
   const allowedTools = new Set(section.allow_tools ?? [])
-  const profileRules = section.permissions ?? []
 
   const permissionPolicy: PermissionPolicy = {
-    decide(tool: string, operatorApproved: boolean): PermissionDecision {
+    decide(tool: string, operatorApproved: boolean, patterns?: readonly string[]): PermissionDecision {
       if (tool === "external_directory") return "reject"
       if (deniedTools.has(tool)) return "reject"
-      // Explicit profile rules take precedence; deny wins over ask/allow.
-      const matching = profileRules.filter((rule) => rule.permission === tool || rule.permission === "*")
-      if (matching.some((rule) => rule.action === "deny")) return "reject"
-      if (matching.some((rule) => rule.action === "ask")) return operatorApproved ? "always" : "reject"
-      if (matching.some((rule) => rule.action === "allow")) return "always"
-      if (allowedTools.has(tool)) return "always"
-      return basePolicy.decide(tool, operatorApproved)
+      const eventPatterns = patterns !== undefined && patterns.length > 0 ? patterns : ["*"]
+      // Evaluate every requested pattern fail-closed; precedence: deny > ask > allow.
+      for (const candidate of eventPatterns) {
+        const matching = profileRules.filter(
+          (rule) =>
+            globMatch(rule.permission, tool) &&
+            (globMatch(rule.pattern, candidate) || (candidate === "*" && rule.action !== "allow")),
+        )
+        if (matching.some((rule) => rule.action === "deny")) return "reject"
+        if (matching.some((rule) => rule.action === "ask")) {
+          if (!operatorApproved) return "reject"
+          continue
+        }
+        if (matching.some((rule) => rule.action === "allow")) continue
+        if (allowedTools.has(tool)) continue
+        return "reject"
+      }
+      return "always"
     },
   }
 
@@ -109,6 +145,7 @@ export interface MappedOpencodeEvent {
   readonly permissionRequest?: {
     readonly permissionId: string
     readonly permission: string
+    readonly patterns?: readonly string[]
   }
 }
 
@@ -130,20 +167,27 @@ function truncate(text: string, max: number): string {
  * Maps one `@opencode-ai/sdk/v2` SSE event for `sessionId` into normalized
  * job events and lifecycle signals.
  */
-export function mapOpencodeSdkEvent(event: OpencodeEvent, sessionId: string): MappedOpencodeEvent {
+export function mapOpencodeSdkEvent(
+  event: OpencodeEvent,
+  sessionId: string,
+  knownSecrets?: readonly string[],
+): MappedOpencodeEvent {
   const props = event.properties as Record<string, unknown> | undefined
   const target = eventSessionId(props)
-  if (target !== undefined && target !== sessionId) return {}
+  // Fail closed: events without a matching sessionID never bleed into this session.
+  if (target !== sessionId) return {}
+
+  const secrets = knownSecrets ? [...knownSecrets] : []
 
   if (event.type === "message.part.updated") {
     const part = props?.part as Record<string, unknown> | undefined
     if (!part) return {}
     if (part.type === "tool") {
-      const tool = redactSecretsFromText(String(part.tool ?? "tool"))
+      const tool = redactSecretsFromText(String(part.tool ?? "tool"), secrets)
       const state = part.state as Record<string, unknown> | undefined
       const status = typeof state?.status === "string" ? state.status : "unknown"
       const callId = typeof part.callID === "string" ? part.callID : undefined
-      const detail = truncate(redactSecretsFromText(`Tool ${tool}: ${status}`), 300)
+      const detail = truncate(redactSecretsFromText(`Tool ${tool}: ${status}`, secrets), 300)
       return {
         jobEvent: {
           type: "tool",
@@ -157,7 +201,7 @@ export function mapOpencodeSdkEvent(event: OpencodeEvent, sessionId: string): Ma
       }
     }
     if (part.type === "text" && typeof part.text === "string" && part.text.trim() !== "") {
-      const cleaned = redactSecretsFromText(part.text)
+      const cleaned = redactSecretsFromText(part.text, secrets)
       return {
         assistantText: cleaned,
         jobEvent: {
@@ -173,7 +217,14 @@ export function mapOpencodeSdkEvent(event: OpencodeEvent, sessionId: string): Ma
     const permissionId = String(props?.permissionID ?? props?.id ?? "")
     const permission = String(props?.permission ?? "")
     if (!permissionId || !permission) return {}
-    return { permissionRequest: { permissionId, permission } }
+    const patterns = extractPermissionPatterns(props)
+    return {
+      permissionRequest: {
+        permissionId,
+        permission,
+        ...(patterns.length > 0 ? { patterns } : {}),
+      },
+    }
   }
 
   if (event.type === "session.error") {
@@ -186,7 +237,7 @@ export function mapOpencodeSdkEvent(event: OpencodeEvent, sessionId: string): Ma
           : typeof props?.message === "string"
             ? props.message
             : "OpenCode session error"
-    return { terminalError: redactSecretsFromText(raw) }
+    return { terminalError: redactSecretsFromText(raw, secrets) }
   }
 
   if (event.type === "session.idle") {
@@ -240,7 +291,7 @@ export function createOpencodeDriver(options: CreateOpencodeDriverOptions): Runt
       const abort = async (): Promise<void> => {
         if (aborted) return
         aborted = true
-        await client.abortSession(sessionId).catch(() => undefined)
+        await client.abortSession(sessionId, input.cwd).catch(() => undefined)
       }
 
       const ensureStarted = (): Promise<DriverStepOutcome> => {
@@ -257,7 +308,7 @@ export function createOpencodeDriver(options: CreateOpencodeDriverOptions): Runt
             if (timer !== undefined) clearInterval(timer)
             if (outcome.state === "completed") {
               queue.push({ type: "result", data: { outcome: "succeeded", summary: outcome.summary } })
-              const usage = await client.getSessionUsage?.(sessionId).catch(() => undefined)
+              const usage = await client.getSessionUsage?.(sessionId, input.cwd).catch(() => undefined)
               queue.close()
               resolveOutcome({
                 ...outcome,
@@ -291,7 +342,7 @@ export function createOpencodeDriver(options: CreateOpencodeDriverOptions): Runt
               return
             }
             try {
-              const status = await client.getSessionStatus(sessionId)
+              const status = await client.getSessionStatus(sessionId, input.cwd)
               if (status === "idle") {
                 await finish({
                   state: "completed",
@@ -329,13 +380,22 @@ export function createOpencodeDriver(options: CreateOpencodeDriverOptions): Runt
                   })
                   break
                 }
-                const mapped = mapOpencodeSdkEvent(raw, sessionId)
+                const mapped = mapOpencodeSdkEvent(raw, sessionId, input.knownSecrets)
                 if (mapped.assistantText !== undefined) lastAssistantText = mapped.assistantText
                 if (mapped.jobEvent !== undefined) queue.push(mapped.jobEvent)
                 if (mapped.permissionRequest !== undefined) {
-                  const decision = policy.permissionPolicy.decide(mapped.permissionRequest.permission, operatorApproved)
+                  const decision = policy.permissionPolicy.decide(
+                    mapped.permissionRequest.permission,
+                    operatorApproved,
+                    mapped.permissionRequest.patterns,
+                  )
                   if (decision === "reject") permissionDenials += 1
-                  await client.replyPermission(sessionId, mapped.permissionRequest.permissionId, decision)
+                  await client.replyPermission(
+                    sessionId,
+                    mapped.permissionRequest.permissionId,
+                    decision,
+                    input.cwd,
+                  )
                   queue.push({
                     type: "tool",
                     data: { detail: `Permission ${mapped.permissionRequest.permission}: ${decision}` },

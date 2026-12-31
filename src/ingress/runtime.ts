@@ -254,13 +254,11 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
     // Per-job worktrees under `<state>/repos` and `<state>/worktrees` (Phase 5).
     // Nothing runs yet, so every worktree on disk was left by a previous process.
     const repoWorkspaces = needsWorkspaces
-      ? (options.deps?.repoWorkspaces ?? new RepoWorkspaceManager({ stateDir: options.stateDir }))
+      ? (options.deps?.repoWorkspaces ?? new RepoWorkspaceManager({ stateDir: options.stateDir, knownSecrets }))
       : undefined
     if (repoWorkspaces !== undefined) await repoWorkspaces.sweepStale().catch(() => undefined)
 
-    const runnerKnownSecrets = [options.bearerToken, options.operatorToken].filter(
-      (value): value is string => typeof value === "string" && value.length > 0,
-    )
+    const runnerKnownSecrets = knownSecrets
     const claudeJobRunner = usesClaude
       ? new ClaudeJobRunner({
             config,

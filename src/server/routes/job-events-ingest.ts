@@ -66,6 +66,7 @@ export function registerJobEventsIngestRoute(
     if (dependencies.dispatchLedger !== undefined) {
       const result = await dependencies.dispatchLedger.applyEvent({
         job_id: event.job_id,
+        peer: event.source_agent_id,
         seq: event.seq,
         status: event.status,
         kind: event.kind,
@@ -75,6 +76,12 @@ export function registerJobEventsIngestRoute(
         ...(event.approve_hint !== undefined ? { approve_hint: event.approve_hint } : {}),
         ...(event.handoff !== undefined ? { handoff: event.handoff } : {}),
       })
+      if (result.mismatch) {
+        return reply.code(403).send({
+          code: "peer_mismatch",
+          error: "Event source does not match dispatched peer",
+        })
+      }
       if (result.entry === undefined) {
         return reply.code(404).send({ code: "unknown_job", error: "Unknown job" })
       }

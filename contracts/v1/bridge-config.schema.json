@@ -652,6 +652,25 @@
         "require_approval_for"
       ],
       "additionalProperties": false
+    },
+    "wake": {
+      "type": "object",
+      "properties": {
+        "codex_resume_enabled": {
+          "type": "boolean"
+        },
+        "opencode_base_url": {
+          "type": "string",
+          "format": "uri",
+          "title": "BridgeConfigWakeOpencodeBaseUrl"
+        },
+        "opencode_password_env": {
+          "type": "string",
+          "minLength": 1,
+          "title": "BridgeConfigWakeOpencodePasswordEnv"
+        }
+      },
+      "additionalProperties": false
     }
   },
   "required": [

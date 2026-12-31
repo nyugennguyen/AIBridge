@@ -69,9 +69,9 @@ export class CallbackReporter {
         agents: this.options.agents ?? [],
       })
 
-      // Attempt immediate transmission with single-record claim batch size
-      const { token, rows } = this.options.outboxStore.claim(Date.now(), 1)
-      for (const claimedRow of rows) {
+      // Attempt immediate transmission by claiming this exact enqueued record
+      const { token, row: claimedRow } = this.options.outboxStore.claimById(row.outbox_id, Date.now())
+      if (claimedRow !== null) {
         await this.options.outboxStore.deliverClaimedRow(claimedRow, token, bearerToken, {
           fetcher: this.fetcher,
           ...(this.options.signer ? { signer: this.options.signer } : {}),

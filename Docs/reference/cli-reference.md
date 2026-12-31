@@ -38,7 +38,7 @@ Commands:
   update   Install the latest version from npm and restart running bridges
   bundle   Generate diagnostic support bundle
   plugin   Install/remove the AIBridge plugin (Claude Code, Antigravity)
-  mcp      MCP server used by orchestrator plugins (serve, summary)
+  mcp      MCP server used by orchestrator plugins (serve, summary, pre-invocation, post-tool-use)
   discover List tailnet peers and probe their /health (read-only)
   enroll   Pair nodes with a one-time code (issue, join, list, revoke)
   approve  Approve a job held for operator approval (on the worker node)

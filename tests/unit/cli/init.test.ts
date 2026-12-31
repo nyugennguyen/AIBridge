@@ -340,13 +340,14 @@ class TestFileOps implements SetupFileOps {
   }
 }
 
-function runner(params: { opencode?: boolean; claude?: boolean; gitToplevel?: string; dnsName?: string } = {}): ProcessRunner {
+function runner(params: { opencode?: boolean; claude?: boolean; codex?: boolean; gitToplevel?: string; dnsName?: string } = {}): ProcessRunner {
   return {
     async exec(argv) {
       const cmd = argv.join(" ")
       if (cmd === "which tmux" || cmd === "which tailscale") return { exitCode: 0, stdout: "", stderr: "" }
       if (cmd === "which opencode") return { exitCode: params.opencode ?? true ? 0 : 1, stdout: "", stderr: "" }
       if (cmd === "which claude") return { exitCode: params.claude ?? false ? 0 : 1, stdout: "", stderr: "" }
+      if (cmd === "which codex") return { exitCode: params.codex ?? false ? 0 : 1, stdout: "", stderr: "" }
       if (argv[0] === "git" && argv.includes("--show-toplevel")) {
         return params.gitToplevel !== undefined ? { exitCode: 0, stdout: params.gitToplevel, stderr: "" } : { exitCode: 128, stdout: "", stderr: "" }
       }
@@ -421,7 +422,7 @@ describe("setup wizard, quickstart mode (aibr init questions 1–3)", () => {
     })
     expect(outcome.kind).toBe("persisted")
     expect(prompter.asked).toHaveLength(3)
-    expect(prompter.asked[1]).toContain("opencode or claude")
+    expect(prompter.asked[1]).toContain("opencode, claude, or codex")
     expect(fileOps.writtenConfigs[`${HOME}/.config/aibridge/dev/config.json`]?.runtime).toMatchObject({ kind: "claude" })
   })
 

@@ -50,13 +50,35 @@ describe("GET /jobs", () => {
     const body = response.json()
     expect(body.jobs.map((job: { job_id: string }) => job.job_id)).toEqual(["job_new", "job_held", "job_old"])
     expect(body.next_before).toBeNull()
-    expect(body.jobs[1]).toMatchObject({ status: "awaiting_approval", awaiting_approval: true, final: false, capability: "testing", source_agent_id: "dev-main" })
-    expect(body.jobs[2]).toMatchObject({ status: "completed", final: true, awaiting_approval: false })
+    expect(body.jobs[0]).toMatchObject({ status: "running", display_state: "working" })
+    expect(body.jobs[1]).toMatchObject({ status: "awaiting_approval", display_state: "needs_input", awaiting_approval: true, final: false, capability: "testing", source_agent_id: "dev-main" })
+    expect(body.jobs[2]).toMatchObject({ status: "completed", display_state: "done", final: true, awaiting_approval: false })
     expect(Object.keys(body.jobs[0]).sort()).toEqual(
-      ["awaiting_approval", "capability", "created_at", "final", "job_id", "launch_started_at", "source_agent_id", "status", "updated_at"].sort(),
+      ["awaiting_approval", "capability", "created_at", "display_state", "final", "job_id", "launch_started_at", "source_agent_id", "status", "updated_at"].sort(),
     )
     expect(response.body).not.toContain("Run tests.")
     expect(response.body).not.toContain("prompt")
+  })
+
+  it("includes display_state for all five user-facing states", async () => {
+    const h = await jobApiApp()
+    await h.seedJob("job_working", "dev-main", "running", "2026-11-24T00:00:00.000Z")
+    await h.seedJob("job_needs_input", "dev-main", "awaiting_approval", "2026-11-23T00:00:00.000Z")
+    await h.seedJob("job_done", "dev-main", "completed", "2026-11-22T00:00:00.000Z")
+    await h.seedJob("job_failed", "dev-main", "failed", "2026-11-21T00:00:00.000Z")
+    await h.seedJob("job_stopped", "dev-main", "running", "2026-11-20T00:00:00.000Z")
+    await h.jobManager.markFailed("job_stopped", CANCELLED_BY_REQUESTER)
+
+    const body = (await h.asPeer("dev-main", "GET", "/jobs")).json()
+    expect(
+      body.jobs.map((job: { job_id: string; display_state: string }) => [job.job_id, job.display_state]),
+    ).toEqual([
+      ["job_working", "working"],
+      ["job_needs_input", "needs_input"],
+      ["job_done", "done"],
+      ["job_failed", "failed"],
+      ["job_stopped", "stopped"],
+    ])
   })
 
   it("filters by status and carries the error of a failed job", async () => {

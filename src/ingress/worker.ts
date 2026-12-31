@@ -21,8 +21,8 @@
 
 import { createRuntime, type Runtime, type RuntimeOptions } from "./runtime.js"
 import { IngressDrainer, type IngressLifecycleObserver } from "./drainer.js"
-import { reconcileJobsAfterRestart, startPeriodicSweep, type RestartReconcileResult } from "../jobs/reconcile.js"
-import { relaunchRunnerJobs } from "../server/routes/claude-dispatch.js"
+import { notRelaunchedError, reconcileJobsAfterRestart, relaunchJobs, startPeriodicSweep, waitUntil, type RestartReconcileResult } from "../jobs/reconcile.js"
+import { startOpencodeSession } from "../opencode/launch.js"
 import { acquireStateLock, type StateLock } from "../host/state-lock.js"
 
 export const INGRESS_OUTBOX_ENV = "AIBRIDGE_INGRESS_OUTBOX"
@@ -162,18 +162,34 @@ async function startIngressWorkerHoldingLock(
     void runtime.reportTerminalJob(job)
   }
   // Awaited before the first drain, so a relaunch never races new work.
-  await relaunchRunnerJobs(reconciled.relaunch, {
-    jobManager: runtime.jobManager,
-    opencodeClient: runtime.opencodeClient,
-    taskGraphSyncer: runtime.taskGraphSyncer,
-    reportTerminalJob: runtime.reportTerminalJob,
-    callbackReporter: runtime.callbackReporter,
-    config: runtime.config,
-    bearerToken: options.bearerToken,
-    ...(runtime.jobRunner !== undefined ? { jobRunner: runtime.jobRunner } : {}),
-    ...(runtime.claudeJobRunner !== undefined ? { claudeJobRunner: runtime.claudeJobRunner } : {}),
-    ...(options.log !== undefined ? { log: options.log } : {}),
-  })
+  // Router mode forbids capability_profiles (see bridgeConfigSchema.superRefine)
+  // and dispatches through startOpencodeSession in IngressDrainer, so relaunch
+  // uses the same legacy OpenCode launcher here after a single health wait.
+  if (reconciled.relaunch.length > 0) {
+    const healthy = await waitUntil(() => runtime.opencodeClient.health(), {
+      timeoutMs: 15_000,
+      intervalMs: 500,
+    })
+    await relaunchJobs(reconciled.relaunch, async (job) => {
+      if (!healthy) {
+        const failed = await runtime.jobManager
+          .markFailed(job.id, notRelaunchedError("OpenCode unavailable"))
+          .catch(() => undefined)
+        if (failed !== undefined) {
+          await runtime.taskGraphSyncer.syncJobToTask(job.trigger.task_id ?? `#${job.id}`, "failed").catch(() => undefined)
+          await runtime.reportTerminalJob(failed)
+        }
+        return
+      }
+      const { running } = await startOpencodeSession(job, {
+        jobManager: runtime.jobManager,
+        opencodeClient: runtime.opencodeClient,
+        reportTerminalJob: runtime.reportTerminalJob,
+      })
+      await runtime.taskGraphSyncer.syncJobToTask(job.trigger.task_id ?? `#${job.id}`, "running").catch(() => undefined)
+      void runtime.monitorSession(running)
+    })
+  }
   const restartReconcile = reconciled
   const stopSweep = startPeriodicSweep({
     jobManager: runtime.jobManager,

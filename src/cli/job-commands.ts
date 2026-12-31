@@ -21,6 +21,7 @@
  * are stripped before it reaches the terminal.
  */
 import { join } from "node:path"
+import { displayState, type DisplayState, type DisplayStateStatus } from "../jobs/display-state.js"
 import { BridgeTools, defaultBridgeToolDeps, type BridgeToolDeps, type LoadedProfile } from "../mcp/bridge-tools.js"
 import { prepareSignedRequest } from "../mcp/signed-http.js"
 import { confirmOnTerminal, describeJob, loadOperatorEndpoint, operatorRequest, realOperatorDeps, sanitizeForTerminal } from "./approve.js"
@@ -315,12 +316,38 @@ interface JobRow {
   readonly node: string
   readonly job_id: string
   readonly status: string
+  readonly display_state?: DisplayState
   readonly capability: string
   readonly source_agent_id: string
   readonly created_at: string
   readonly updated_at: string
   readonly error?: string
   readonly final: boolean
+}
+
+const DISPLAY_STATES: ReadonlySet<DisplayState> = new Set(["working", "needs_input", "done", "failed", "stopped"])
+const DISPLAY_STATE_STATUSES: ReadonlySet<DisplayStateStatus> = new Set([
+  "received",
+  "accepted",
+  "awaiting_approval",
+  "blocked",
+  "session_created",
+  "running",
+  "reporting",
+  "completed",
+  "failed",
+  "timed_out",
+  "callback_failed",
+  "worker_lost",
+])
+
+/** Preserves a valid `display_state` from a 3.3+ peer, or derives it from status/error for 3.2.x peers. */
+function resolveDisplayState(rawDisplayState: unknown, status: string, error: string | undefined): DisplayState | undefined {
+  if (typeof rawDisplayState === "string" && DISPLAY_STATES.has(rawDisplayState as DisplayState)) {
+    return rawDisplayState as DisplayState
+  }
+  if (!DISPLAY_STATE_STATUSES.has(status as DisplayStateStatus)) return undefined
+  return displayState({ status: status as DisplayStateStatus, error }).state
 }
 
 function rowsOf(node: string, body: Record<string, unknown>): JobRow[] {
@@ -330,15 +357,19 @@ function rowsOf(node: string, body: Record<string, unknown>): JobRow[] {
     if (raw === null || typeof raw !== "object") continue
     const job = raw as Record<string, unknown>
     if (typeof job.job_id !== "string") continue
+    const status = typeof job.status === "string" ? job.status : "unknown"
+    const error = typeof job.error === "string" ? job.error : undefined
+    const resolvedDisplayState = resolveDisplayState(job.display_state, status, error)
     rows.push({
       node,
       job_id: job.job_id,
-      status: typeof job.status === "string" ? job.status : "unknown",
+      status,
+      ...(resolvedDisplayState !== undefined ? { display_state: resolvedDisplayState } : {}),
       capability: typeof job.capability === "string" ? job.capability : "",
       source_agent_id: typeof job.source_agent_id === "string" ? job.source_agent_id : "",
       created_at: typeof job.created_at === "string" ? job.created_at : "",
       updated_at: typeof job.updated_at === "string" ? job.updated_at : "",
-      ...(typeof job.error === "string" ? { error: job.error } : {}),
+      ...(error !== undefined ? { error } : {}),
       final: job.final === true,
     })
   }

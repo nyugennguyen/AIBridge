@@ -21,6 +21,7 @@
 
 import { createRuntime, type Runtime, type RuntimeOptions } from "./runtime.js"
 import { IngressDrainer, type IngressLifecycleObserver } from "./drainer.js"
+import { startEgressOutboxDrain } from "../callback/reporter.js"
 import { notRelaunchedError, reconcileJobsAfterRestart, relaunchJobs, startPeriodicSweep, waitUntil, type RestartReconcileResult } from "../jobs/reconcile.js"
 import { startOpencodeSession } from "../opencode/launch.js"
 import { acquireStateLock, type StateLock } from "../host/state-lock.js"
@@ -67,6 +68,8 @@ export interface IngressWorkerOptions extends RuntimeOptions {
   readonly ingressObserver?: IngressLifecycleObserver
   /** Period of the deadline sweep. Default 60 s; tests shorten it. */
   readonly sweepIntervalMs?: number
+  /** Period of the background egress outbox drain loop. Default 5 s; tests shorten it. */
+  readonly egressDrainIntervalMs?: number
 }
 
 export const DEFAULT_POLL_INTERVAL_MS = 500
@@ -197,6 +200,11 @@ async function startIngressWorkerHoldingLock(
     isActive: runtime.isJobActive,
     ...(options.sweepIntervalMs !== undefined ? { intervalMs: options.sweepIntervalMs } : {}),
   })
+  const stopEgressDrain = startEgressOutboxDrain({
+    callbackReporter: runtime.callbackReporter,
+    bearerToken: options.bearerToken,
+    ...(options.egressDrainIntervalMs !== undefined ? { intervalMs: options.egressDrainIntervalMs } : {}),
+  })
 
   drainer.start(options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS)
 
@@ -204,6 +212,7 @@ async function startIngressWorkerHoldingLock(
   const stopped = new Promise<void>((resolve) => {
     stop = () => {
       stopSweep()
+      stopEgressDrain()
       drainer.stop()
       runtime.eventStore?.close()
       lock.release()

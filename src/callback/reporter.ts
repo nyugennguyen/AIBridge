@@ -171,3 +171,45 @@ export class CallbackReporter {
     return { delivered, failed, requeued }
   }
 }
+
+export const DEFAULT_EGRESS_DRAIN_INTERVAL_MS = 5_000
+
+/**
+ * Starts a periodic single-flight drain loop for pending and stale rows in the
+ * durable egress outbox. Triggers one immediate pass on startup, swallows
+ * unexpected errors so the timer stays alive, and unrefs the interval so tests
+ * exit cleanly.
+ */
+export function startEgressOutboxDrain(options: {
+  readonly callbackReporter: CallbackReporter
+  readonly bearerToken: string | null
+  readonly intervalMs?: number
+  readonly limit?: number
+}): () => void {
+  let stopped = false
+  let draining = false
+  const limit = options.limit ?? 25
+
+  const runOnce = async (): Promise<void> => {
+    if (stopped || draining) return
+    draining = true
+    try {
+      await options.callbackReporter.drainPending(options.bearerToken, { limit })
+    } catch {
+      /* background drain retries on the next tick */
+    } finally {
+      draining = false
+    }
+  }
+
+  void runOnce()
+  const timer = setInterval(() => {
+    void runOnce()
+  }, options.intervalMs ?? DEFAULT_EGRESS_DRAIN_INTERVAL_MS)
+  timer.unref()
+
+  return () => {
+    stopped = true
+    clearInterval(timer)
+  }
+}

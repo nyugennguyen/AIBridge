@@ -18,7 +18,9 @@
 
 **AIBridge** is a resilient, polyglot orchestrator and agent mesh connecting OpenCode, Claude Code, and Codex execution daemons securely across machines over private Tailscale networks.
 
-A typical setup: **Claude Code or Antigravity on your laptop is the orchestrator**. Through the AIBridge plugin it hands work (integration tests, bug reproduction, log reading, a fix on a branch) to worker nodes such as a staging VPS, then reads the findings and continues locally. Each worker runs the job with Claude Code or OpenCode, inside a capability profile it controls, pinned to an exact commit.
+A typical setup: **Claude Code, Antigravity, Codex, or OpenCode on your workstation is the orchestrator**. Through the AIBridge MCP integration it hands work (integration tests, bug reproduction, log reading, a fix on a branch) to worker nodes such as a staging VPS, receives signed status pushes and completion reports, and wakes the session without polling. Each worker runs the job on a unified runner (`JobRunner`) with Claude Code, OpenCode, or Codex, inside a per-runtime capability profile it controls, pinned to an exact commit in its own git worktree.
+
+**New in 3.3.0:** Every node runs `aibr serve` (`accept_jobs: false` on orchestrator-only nodes, Tailscale/loopback bind), supporting 4 orchestrators (Claude Code, Antigravity, Codex, OpenCode) and 3 worker runtimes (`claude`, `codex`, `opencode`) on unified `JobRunner` with per-runtime capability profiles, signed `POST /jobs/events` status push, durable orchestrator wake without polling, SQLite event storage (`events.sqlite`), project memory handoffs, `worker_lost` watchdog, and `display_state`. See the [CHANGELOG](CHANGELOG.md#330---2026-12-31).
 
 **New in 3.2.4:** Antigravity-only orchestrator preflight checks (`claude|agy`), installer flags (`--with-antigravity-plugin` / `--without-antigravity-plugin`), bundled Antigravity plugin logo, and updated onboarding docs. See the [CHANGELOG](CHANGELOG.md#324---2026-12-20).
 
@@ -30,29 +32,32 @@ A typical setup: **Claude Code or Antigravity on your laptop is the orchestrator
 
 ## Architecture Overview
 
-By default the bridge (`aibr serve`) admits `/trigger` itself and runs each job on the worker's runtime:
+By default every node runs `aibr serve` over Tailscale. On worker nodes (`accept_jobs: true`), `aibr serve` admits `/trigger` and runs each job on the configured runtime (`claude`, `codex`, or `opencode`) via the unified `JobRunner`. On orchestrator-only nodes (`accept_jobs: false`, bound to Tailscale or loopback), `aibr serve` refuses `/trigger` (`409 node_not_accepting_jobs`) while accepting signed `POST /jobs/events` status pushes and `POST /report` callbacks to update the dispatch ledger, project memory handoffs, and the durable wake outbox without polling:
 
 ```
-   Orchestrator: Claude Code / Antigravity + AIBridge plugin, or `aibr send`
+   Orchestrator: Claude Code / Antigravity / Codex / OpenCode + `aibr mcp serve`
+          │  (also runs `aibr serve` with `accept_jobs: false` for events/reports/wake)
           │  POST /trigger over Tailscale (bearer token + ed25519 signature)
           ▼
    ┌──────────────────────────────────────────────────────────────┐
    │ aibr serve (Bun / TypeScript) on the worker's Tailscale IP   │
    │ • Authentication, pinned peer keys, replay protection        │
    │ • Source authorization & project allowlists                  │
-   │ • Capability profile + frozen safety floor of deny rules     │
+   │ • Per-runtime capability profile + frozen safety floor       │
    │ • Operator approval for gated jobs (hash-chained ledger)     │
-   │ • Job pinned to repo@sha, run in its own git worktree        │
-   └───────────────┬──────────────────────────────┬───────────────┘
-                   ▼                              ▼
-     Claude Code (`claude -p`, per job)   OpenCode (127.0.0.1:4096)
-                   │                              │
-                   └──── POST /report to the orchestrator ────────┘
+   │ • Unified JobRunner: job pinned to repo@sha in git worktree  │
+   │ • SQLite job events (`events.sqlite`) + `display_state`      │
+   └───────────┬────────────────────┬────────────────────┬────────┘
+               ▼                    ▼                    ▼
+     Claude Code (`claude -p`)  Codex (`codex exec`)  OpenCode (127.0.0.1:4096)
+               │                    │                    │
+               └── POST /jobs/events + POST /report to the orchestrator ──────┘
+                   (signed status push -> dispatch ledger + wake outbox)
 ```
 
 ### Optional: Rust ingress router
 
-For OpenCode workers that need a hardened, durable admission tier, `bridge.ingress_mode: "router"` (installer flag `--ingress router`) puts a native Rust router (`aibr-router`) in front of a Bun drain worker (`aibr worker`). Router mode admits on the bearer token only, so it does not support request signing or the Claude Code runtime.
+For OpenCode workers that need a hardened, durable admission tier, `bridge.ingress_mode: "router"` (installer flag `--ingress router`) puts a native Rust router (`aibr-router`) in front of a Bun drain worker (`aibr worker`). Router mode admits on the bearer token only, so it does not support request signing, `accept_jobs: false`, `codex`, `projects[].runtime` overrides, or `capability_profiles`.
 
 ```
                       Private Tailscale Network (100.64.0.0/10)
@@ -112,7 +117,7 @@ AIBridge is tested and supported on:
 Ensure each participating machine has:
 - [Bun](https://bun.sh) `>= 1.3.0` (install from bun.sh)
 - [tmux](https://github.com/tmux/tmux) `>= 3.0` is optional: only `aibr start --foreground` uses it (the default is a launchd/systemd user service). `aibr verify` and `aibr doctor` warn, not fail, when it is missing
-- An agent runtime on workers: [OpenCode](https://opencode.ai) bound strictly to loopback `127.0.0.1:4096` (`bun install -g opencode-ai`) or [Claude Code](https://claude.com/claude-code) 2.1.x or newer, logged in (`claude` once, or `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY`). An orchestrator-only machine needs Claude Code or Antigravity CLI (`agy`), not OpenCode.
+- An agent runtime on workers: [OpenCode](https://opencode.ai) bound strictly to loopback `127.0.0.1:4096` (`bun install -g opencode-ai`), [Claude Code](https://claude.com/claude-code) 2.1.x or newer (logged in via `claude` once, or `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY`), or Codex CLI (`codex` `0.180.0`+, logged in or with `OPENAI_API_KEY` / `CODEX_API_KEY`). An orchestrator-only machine needs an orchestrator CLI (`claude`, `agy`, `codex`, or `opencode`), not a worker runtime, and still runs `aibr serve` (`accept_jobs: false`) bound to Tailscale or loopback to receive signed `POST /jobs/events` and `POST /report` callbacks.
 - [Tailscale](https://tailscale.com) installed, logged in, and authenticated (bridge binds to private Tailscale IPv4, never public Internet)
 
 ---
@@ -127,11 +132,11 @@ One-liner automated installer (macOS, Debian, Ubuntu):
 curl -fsSL https://raw.githubusercontent.com/nyugennguyen/AIBridge/main/scripts/install.sh | bash
 # non-interactive (CI):
 curl -fsSL https://raw.githubusercontent.com/nyugennguyen/AIBridge/main/scripts/install.sh | bash -s -- --yes
-# pick a role and runtime (defaults: --role worker --runtime auto):
-curl -fsSL https://raw.githubusercontent.com/nyugennguyen/AIBridge/main/scripts/install.sh | bash -s -- --role orchestrator
+# pick whether this node accepts jobs (defaults: --accept-jobs --runtime auto):
+curl -fsSL https://raw.githubusercontent.com/nyugennguyen/AIBridge/main/scripts/install.sh | bash -s -- --no-accept-jobs
 ```
 
-Prompts are read from your terminal (`/dev/tty`), so the one-liner works when piped; without a terminal, pass `--yes`. Flags: `--role worker|orchestrator|both`, `--runtime opencode|claude|auto`, `--with-claude-plugin`, `--with-antigravity-plugin`, `--ingress router`, `--with-units` (needs a repository checkout). The installer offers to install Tailscale, never installs OpenCode or Claude Code (it prints the install command), and only prints a note (no prompt) when tmux is absent on a worker, and offers to add Bun's bin directory to your shell `PATH`.
+Prompts are read from your terminal (`/dev/tty`), so the one-liner works when piped; without a terminal, pass `--yes`. Flags: `--accept-jobs` / `--no-accept-jobs` (deprecated `--role worker|orchestrator|both` still accepted), `--runtime opencode|claude|auto`, `--with-claude-plugin`, `--with-antigravity-plugin`, `--ingress router`, `--with-units` (needs a repository checkout). The installer offers to install Tailscale, never installs OpenCode, Claude Code, or Codex (it prints the install command), and only prints a note (no prompt) when tmux is absent on a worker, and offers to add Bun's bin directory to your shell `PATH`.
 
 Manual fallback via Bun:
 
@@ -150,20 +155,20 @@ aibr init
 
 At most four questions:
 
-1. **Role** — `worker` (runs jobs here), `orchestrator` (Claude Code or Antigravity dispatches work from here), or `both`.
-2. **Runtime** — `opencode` or `claude`, detected on `PATH`; asked only when both or neither is installed.
+1. **Accept jobs** — whether this machine accepts jobs from other nodes (`--accept-jobs` / `--no-accept-jobs`; deprecated `--role` still accepted).
+2. **Runtime** — `opencode` or `claude`, detected on `PATH`; asked only when both or neither is installed (Codex workers can be configured via `runtime.kind: "codex"` or `projects[].runtime`).
 3. **Project directory** (workers) — defaults to the git root of the current directory. `$HOME`, `/` and any parent of `$HOME` are refused.
 4. **Network** — press Enter to create a new one (this machine prints a one-time pairing code), or paste the code another machine printed to join it.
 
-Everything else has a safe default and is never shown: the bearer token and OpenCode password are generated (`0600` files under `~/.local/share/aibridge/<profile>/secrets/`), new profiles require ed25519-signed requests, the bridge listens on the Tailscale IP, port `8787`. A worker's bridge is then started as a user service (see step 3 below). Every answer has a flag (`aibr init --help`), so `aibr init --role worker --runtime claude --project ~/src/app --new` asks nothing.
+Everything else has a safe default and is never shown: the bearer token and OpenCode password are generated (`0600` files under `~/.local/share/aibridge/<profile>/secrets/`), new profiles require ed25519-signed requests, the bridge listens on the Tailscale IP, port `8787`. Every node's bridge is then started as a user service (`aibr start`, running `aibr serve` with `accept_jobs: false` on orchestrator-only nodes so signed `/jobs/events` and `/report` callbacks reach it). Every answer has a flag (`aibr init --help`), so `aibr init --accept-jobs --runtime claude --project ~/src/app --new` asks nothing.
 
 A typical two-machine setup:
 
 ```bash
 # on the worker (e.g. a staging VPS): prints a pairing code
-aibr init --role worker
+aibr init --accept-jobs
 # on your laptop: paste that code when asked
-aibr init --role orchestrator
+aibr init --no-accept-jobs
 ```
 
 Pairing pins both machines' keys, writes `agents[]` / `allowed_sources[]` on both sides, and hands the worker's bearer token over without anyone copying it. To pair more machines later: `aibr enroll issue` on the worker, `aibr enroll join <code>` on the other node ([pairing guide](Docs/guides/pairing.md)).
@@ -204,31 +209,38 @@ aibr send staging-vps "Run the tests and report failures." --capability run-test
 
 ---
 
-## Claude Code & Antigravity
+## Orchestrators & Worker Runtimes
 
-### As the orchestrator (plugin)
+### As the orchestrator (plugin / MCP)
 
 ```bash
-aibr plugin install claude        # or: install.sh --role orchestrator --with-claude-plugin
-aibr plugin install antigravity   # or: install.sh --role orchestrator --with-antigravity-plugin
+aibr plugin install claude        # or: install.sh --no-accept-jobs --with-claude-plugin
+aibr plugin install antigravity   # or: install.sh --no-accept-jobs --with-antigravity-plugin
+aibr plugin install codex         # registers aibr mcp serve + aibridge-dispatch skill
+aibr plugin install opencode      # registers aibr mcp serve + aibridge-dispatch skill
 aibr plugin status claude
 aibr plugin status antigravity
 ```
 
-This registers the plugin bundled in the npm package through the official `claude plugin` or `agy plugin` CLI; it never edits `~/.claude` or `~/.gemini` files directly. In your orchestrator session you then get:
+This registers the plugin or MCP integration bundled in the npm package through the official `claude plugin`, `agy plugin`, `codex mcp`, or `opencode mcp` CLI; it never edits `~/.claude` or `~/.gemini` files directly. In your orchestrator session you then get:
 
-- MCP tools `bridge_peers`, `bridge_dispatch`, `bridge_status`, `bridge_await`, `bridge_result`, `bridge_events` and `bridge_cancel` (cancels only jobs this node dispatched; needs signed requests). There is deliberately no approve tool: approval stays with the operator.
-- The `aibridge-dispatch` skill, which pushes the branch, dispatches with the commit sha, waits and reads the findings.
+- MCP tools `bridge_peers`, `bridge_dispatch`, `bridge_status`, `bridge_await`, `bridge_result`, `bridge_events` and `bridge_cancel` (cancels only jobs this node dispatched; needs signed requests), with `display_state` (`working`, `needs_input`, `done`, `failed`, `stopped`). There is deliberately no approve tool: approval stays with the operator.
+- Durable orchestrator wake without polling: Claude MCP channels (`experimental: { "claude/channel": {} }`), Antigravity zero-network `PreInvocation`/`PostToolUse` hooks, OpenCode `promptAsync`, and opt-in Codex `exec resume` (`wake.codex_resume_enabled`, off by default).
+- The `aibridge-dispatch` skill, which pushes the branch, dispatches with the commit sha, and reads the findings.
 - `/aibridge:bridge-send <peer> <capability> <task>` and `/aibridge:bridge-status` (Claude Code).
-- A short summary of peers and running jobs at session start.
+- A short summary of peers and running jobs at session start (`aibr mcp summary`).
 
-Ask Claude or Antigravity something like *"run the integration tests on staging-vps for this branch and fix what fails"*. Details: [Claude Code as Orchestrator](Docs/guides/claude-code-orchestrator.md) and [Antigravity as Orchestrator](Docs/guides/antigravity-orchestrator.md).
+Ask your orchestrator something like *"run the integration tests on staging-vps for this branch and fix what fails"*. Details: [Claude Code as Orchestrator](Docs/guides/claude-code-orchestrator.md), [Antigravity as Orchestrator](Docs/guides/antigravity-orchestrator.md), [Codex as Orchestrator](Docs/guides/codex-orchestrator.md), and [OpenCode as Orchestrator](Docs/guides/opencode-orchestrator.md).
 
-### As a worker runtime
+### As a worker runtime (`claude`, `codex`, `opencode`)
 
-With `runtime.kind: "claude"` (chosen by `aibr init` when Claude Code is installed), each job runs `claude -p` under a **capability profile** from the worker's own `capability_profiles`: allowed and denied tools, budget, turns, timeout, model and extra instructions. Workers set up by the wizard get a read-only `investigate` profile and a test-only `run-tests` profile. The caller only names the profile; an unknown name gets `403 unknown_capability_profile`.
+Every worker runtime executes through the unified `JobRunner` (`src/runtime/job-runner.ts`) under an explicit per-runtime **capability profile** (`claude`, `codex`, or `opencode` section in `capability_profiles`), pinned to `repo@sha` in its own detached git worktree:
 
-Every launch also carries a frozen **safety floor** of deny rules (secrets, SSH and cloud credentials, AIBridge state, `curl`/`wget`/`ssh`/`sudo`) that no profile can remove. A job may name a configured repository and ref (`repo` + `ref`): the ref is resolved to a sha on acceptance and the job runs in its own detached git worktree, so the result belongs to an exact commit. `limits.max_concurrent_jobs` (default 2) caps parallel jobs. A step-by-step dev → staging walkthrough is in the [runbook](Docs/runbooks/claude-dev-staging.md).
+- **`claude`** (`claude -p`): allowed/denied tools (`allow`, `deny`), `permission_mode`, `max_turns`, `max_budget_usd`, `timeout_s`, model, and extra instructions, with `CLAUDE_SAFETY_FLOOR_DENY` always enforced.
+- **`codex`** (`codex exec --json`): sandbox (`read-only`, `workspace-write`, `danger-full-access`), `--ignore-user-config --ignore-rules`, `approvals_reviewer` / `approve_for_me` (mutually exclusive with `read-only`), and sanitized `CODEX_PROVIDER_ENV_KEYS` ([Codex Conformance Reference](Docs/reference/codex-conformance.md)).
+- **`opencode`** (`opencode serve` on `127.0.0.1:4096`): fail-closed glob permissions (`deny > ask > allow`) with mandatory `external_directory: deny` and SSE `sessionID` isolation.
+
+Workers set up by the wizard get a read-only `investigate` profile and a test-only `run-tests` profile. The caller only names the profile; an unknown name or missing runtime section gets `403`. `limits.max_concurrent_jobs` (default 2) caps parallel jobs across the runner. A step-by-step dev → staging walkthrough is in the [runbook](Docs/runbooks/claude-dev-staging.md).
 
 ---
 
@@ -337,8 +349,8 @@ bun remove -g @nyugennguyen/aibridge
 | `aibr job <id>` | Shows one job; `--events` prints what it did, `-f` follows it until it ends. | Optional |
 | `aibr cancel <id>` | Cancels one job (asks first; `--yes`). Not `aibr stop`, which stops the service or every job. | Optional |
 | `aibr attach <id>` | Read-only `aibr job <id> --events -f`; attaches no terminal. | Optional |
-| `aibr plugin` | Installs, removes or reports the AIBridge plugin (`install\|uninstall\|status claude\|antigravity`). | No |
-| `aibr mcp` | MCP server used by orchestrator plugins (`serve`, `summary`). | Optional |
+| `aibr plugin` | Installs, removes or reports the AIBridge plugin/MCP setup (`install\|uninstall\|status claude\|antigravity\|codex\|opencode`). | No |
+| `aibr mcp` | MCP server and wake hooks used by orchestrator plugins (`serve`, `summary`, `pre-invocation`, `post-tool-use`). | Optional |
 | `aibr update` | Checks for and installs latest version. | Optional |
 | `aibr bundle` | Generates a redacted diagnostic support bundle. | **Yes** |
 | `aibr discover` | Lists tailnet peers and probes each peer's `/health`. | Optional |
@@ -354,9 +366,11 @@ Comprehensive documentation is organized around clear user needs in [`Docs/`](Do
 - [**Documentation Index**](Docs/README.md) — Documentation map and navigation hub.
 - [**Getting Started**](Docs/getting-started.md) — Step-by-step installation, profile setup, and first task dispatch.
 - [**Current Architecture**](Docs/architecture/current-state.md) — Authoritative guide to components, trust boundaries, and persistence.
-- [**Architecture Decisions (ADRs)**](Docs/adr/README.md) — Index of all 16 architectural decision records.
+- [**Architecture Decisions (ADRs)**](Docs/adr/README.md) — Index of all architectural decision records (including ADRs 0018–0020).
 - [**Claude Code as Orchestrator**](Docs/guides/claude-code-orchestrator.md) — Installing and using the AIBridge Claude Code plugin.
 - [**Antigravity as Orchestrator**](Docs/guides/antigravity-orchestrator.md) — Installing and using the AIBridge Antigravity plugin.
+- [**Codex as Orchestrator**](Docs/guides/codex-orchestrator.md) — Configuring `aibr mcp serve` and the `aibridge-dispatch` skill in Codex CLI.
+- [**OpenCode as Orchestrator**](Docs/guides/opencode-orchestrator.md) — Configuring `aibr mcp serve` and the `aibridge-dispatch` skill in OpenCode.
 - [**Pairing Guide**](Docs/guides/pairing.md) — Signed requests and `aibr enroll`.
 - [**Claude Dev → Staging Runbook**](Docs/runbooks/claude-dev-staging.md) — End-to-end setup of a Claude Code orchestrator and a staging worker.
 - [**Configuration Guide**](Docs/guides/configuration.md) — Complete `config.json` schema, XDG directories, and token rotation.
@@ -367,6 +381,7 @@ Comprehensive documentation is organized around clear user needs in [`Docs/`](Do
 - [**Operational Troubleshooting**](Docs/operations/troubleshooting.md) — Executable triage ladder, HTTP status codes, and recovery.
 - [**Security Model**](Docs/security/security-model.md) — Inviolable safety floors, commit-before-202, and secret redaction.
 - [**CLI Reference**](Docs/reference/cli-reference.md) — Generated command-line options and syntax.
+- [**Codex Conformance Reference**](Docs/reference/codex-conformance.md) — Conformance matrix for `codex-cli` runtime execution and events.
 - [**Historical Archive**](Docs/archive/README.md) — Preserved historical plans, brainstorms, and superseded designs.
 
 ---

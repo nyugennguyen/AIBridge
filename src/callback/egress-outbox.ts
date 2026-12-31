@@ -153,7 +153,7 @@ export class EgressOutboxStore {
 
   getByJobId(jobId: string): readonly EgressOutboxRow[] {
     return this.#driver.all<EgressOutboxRow>(
-      "SELECT * FROM egress_outbox WHERE job_id = ? ORDER BY created_at_ms ASC",
+      "SELECT * FROM egress_outbox WHERE job_id = ? ORDER BY created_at_ms ASC, rowid ASC",
       jobId,
     )
   }
@@ -174,7 +174,7 @@ export class EgressOutboxStore {
          WHERE outbox_id IN (
            SELECT outbox_id FROM egress_outbox
            WHERE status = 'pending' AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ?)
-           ORDER BY created_at_ms ASC
+           ORDER BY created_at_ms ASC, rowid ASC
            LIMIT ?
          )`,
         token,
@@ -185,7 +185,7 @@ export class EgressOutboxStore {
     })
 
     const rows = this.#driver.all<EgressOutboxRow>(
-      "SELECT * FROM egress_outbox WHERE claim_token = ? AND status = 'sending'",
+      "SELECT * FROM egress_outbox WHERE claim_token = ? AND status = 'sending' ORDER BY created_at_ms ASC, rowid ASC",
       token,
     )
 

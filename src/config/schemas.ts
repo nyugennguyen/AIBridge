@@ -103,7 +103,7 @@ export const CAPABILITY_PROFILE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,12
  * What a Claude Code worker may do for one capability. Rules use Claude Code
  * permission-rule syntax (`Read`, `Bash(git log *)`). Deny always wins over
  * allow inside Claude Code, and the safety floor in
- * `src/runtime/claude-job-runner.ts` (`CLAUDE_SAFETY_FLOOR_DENY`) is unioned
+ * `src/runtime/claude-driver.ts` (`CLAUDE_SAFETY_FLOOR_DENY`) is unioned
  * into every profile's deny list in code, so no profile can remove it.
  */
 export const claudeCapabilitySectionSchema = z.object({
@@ -458,8 +458,9 @@ export const triggerRequestSchema = z.object({
   /**
    * A key of the worker's `repositories` map (or that entry's exact `url`).
    * The worker runs the job in a fresh worktree of that repository, checked
-   * out at the resolved sha, instead of `project_dir`'s working tree. Claude
-   * runtime only; `project_dir` must still be allowlisted.
+   * out at the resolved sha, instead of `project_dir`'s working tree. Used by
+   * Claude, Codex, and OpenCode runtimes for worktree checkout; `project_dir`
+   * must still be allowlisted.
    */
   repo: z.string().min(1).max(512).optional(),
   /** Branch, tag or sha inside `repo`; resolved to a sha when the job is accepted. Requires `repo`. */

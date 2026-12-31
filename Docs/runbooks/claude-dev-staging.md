@@ -1,10 +1,10 @@
 # Runbook: Claude Code dev → staging
 
 > **Status:** Current
-> **Applies to:** AIBridge 3.2.0
+> **Applies to:** AIBridge 3.3.0
 > **Owner:** Maintainers
 
-This runbook is for the operator of a two-node setup: a **dev** machine where Claude Code acts as the orchestrator through the AIBridge plugin, and a **staging** worker (a VPS or cloud VM) that runs Claude Code jobs under capability profiles. It is Phase 7 of the [Claude adapter & plugin plan](../implementation-plans/claude-adapter-and-plugin.md).
+This runbook is for the operator of a two-node setup: a **dev** machine acting as the orchestrator through the AIBridge MCP integration (Claude Code, Antigravity, Codex CLI, or OpenCode), and a **staging** worker (a VPS or cloud VM) that runs jobs under per-runtime capability profiles (`claude`, `codex`, or `opencode`). It is Phase 7 of the [Claude adapter & plugin plan](../implementation-plans/claude-adapter-and-plugin.md).
 
 Every `aibr` command below was checked against `aibr <command> --help` on this tree. Background: [Pairing nodes](../guides/pairing.md), [Claude Code as orchestrator](../guides/claude-code-orchestrator.md), [ADR 0012](../adr/0012-request-signing-and-pairing.md) (signing), [ADR 0013](../adr/0013-operator-approval-ledger.md) (approval ledger).
 
@@ -38,7 +38,7 @@ Profile names used here: `staging` on the worker, `dev` on the orchestrator. Pat
 The bridge listens on the node's Tailscale address, port 8787. Use Tailscale ACLs so that:
 
 - `tag:aibr-dev` reaches `tag:aibr-staging:8787` (dispatch, job polling, pairing);
-- `tag:aibr-staging` reaches `tag:aibr-dev:8787` (report callbacks; only needed when the dev node runs its own bridge);
+- `tag:aibr-staging` reaches `tag:aibr-dev:8787` (signed `POST /jobs/events` status pushes and `POST /report` callbacks; every node runs `aibr serve` in 3.3.0);
 - staging has **no** rule to `tag:prod` (Tailscale denies by default, so the absence of a rule is the control);
 - Tailscale SSH is off for `tag:aibr-staging`.
 
@@ -78,17 +78,17 @@ The worker's OS user is the real security boundary: jobs run repository code fro
 Then, as the `aibr` user (`sudo -u aibr -i`):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nyugennguyen/AIBridge/main/scripts/install.sh | bash -s -- --role worker --runtime claude --profile staging
+curl -fsSL https://raw.githubusercontent.com/nyugennguyen/AIBridge/main/scripts/install.sh | bash -s -- --accept-jobs --runtime claude --profile staging
 ```
 
 Quickstart (at most four questions; `aibr init --help` lists the flags):
 
 ```bash
-aibr init --profile staging --role worker --runtime claude --project /srv/app --new
+aibr init --profile staging --accept-jobs --runtime claude --project /srv/app --new
 aibr doctor --profile staging
 ```
 
-`--new` creates the network: `aibr init` prints a one-time pairing code (`aibr1-…`), granting by default the capabilities that need no operator approval. Hand the code to the orchestrator ([Install an orchestrator](#install-an-orchestrator)). The bearer token is generated and never shown. A worker's bridge is started as a user service (`aibr start`) unless you pass `--no-start`.
+`--new` creates the network: `aibr init` prints a one-time pairing code (`aibr1-…`), granting by default the capabilities that need no operator approval. Hand the code to the orchestrator ([Install an orchestrator](#install-an-orchestrator)). The bearer token is generated and never shown. The node's bridge is started as a user service (`aibr start`) unless you pass `--no-start`. Workers can also run `opencode` (`--runtime opencode`) or `codex` (`runtime.kind: "codex"` or per-project `projects[].runtime` in `config.json`) on the same unified `JobRunner`.
 
 Use the full wizard instead when you need to change an existing profile or answer every question (`--advanced` adds the ports):
 
@@ -125,16 +125,16 @@ aibr start --profile staging
 On the dev machine, with Claude Code installed:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nyugennguyen/AIBridge/main/scripts/install.sh | bash -s -- --role orchestrator --profile dev
+curl -fsSL https://raw.githubusercontent.com/nyugennguyen/AIBridge/main/scripts/install.sh | bash -s -- --no-accept-jobs --profile dev
 ```
 
 On the worker, issue a pairing code ([Pair nodes](#pair-nodes)) with the capabilities this orchestrator may request, or reuse the one `aibr init` printed. Then on the dev machine:
 
 ```bash
-aibr init --profile dev --role orchestrator --join aibr1-...
+aibr init --profile dev --no-accept-jobs --join aibr1-...
 ```
 
-An orchestrator needs no bridge of its own and gets no token prompt: pairing delivers the worker's bearer token. (`aibr setup --profile dev` with the `orchestrator` role also works; paste the code when Step 4 asks for it.) Then install the plugin and check the whole path:
+Every node runs `aibr serve` in 3.3.0: on an orchestrator-only node (`accept_jobs: false`, bound to Tailscale or loopback), `aibr serve` refuses `/trigger` (`409 node_not_accepting_jobs`) while accepting signed `POST /jobs/events` status pushes and `POST /report` callbacks to wake the local orchestrator session without polling. Pairing delivers the worker's bearer token and records the worker as a report/event-only `allowed_sources[]` entry (`capabilities: []`). (`aibr setup --profile dev` also works; paste the code when Step 4 asks for it.) Then install the plugin and check the whole path:
 
 ```bash
 aibr plugin install claude
@@ -143,11 +143,14 @@ aibr doctor --profile dev
 aibr ping staging --profile dev
 ```
 
-`aibr verify` for an orchestrator checks `claude` or `agy` and `tailscale` only (it does not look for `tmux`). `aibr ping <peer>` takes an `agents[]` id, signs a no-op job to the worker and waits for the result, which proves the path a real job takes.
+`aibr verify` checks `claude|agy` and `tailscale` on orchestrator nodes (it does not look for `tmux`) and flags legacy `role` keys if present, while `aibr doctor` additionally reports runtime discovery across `claude`, `codex`, and `opencode`. `aibr ping <peer>` takes an `agents[]` id, signs a no-op job to the worker and waits for the result, which proves the path a real job takes.
 
-`aibr plugin install claude` defaults to `--scope user`. Exit code `2` means `claude` is not on `PATH`; `3` means Claude Code is too old for `claude plugin` and the manual steps are printed instead. Start a new Claude Code session: its first lines are a peer and job summary from the plugin's SessionStart hook. Usage: [Claude Code as orchestrator](../guides/claude-code-orchestrator.md).
+`aibr plugin install claude` defaults to `--scope user`. Exit code `2` means `claude` is not on `PATH`; `3` means Claude Code is too old for `claude plugin` and the manual steps are printed instead. Start a new Claude Code session: its first lines are a peer and job summary from the plugin's SessionStart hook, and completion/approval wakes arrive over the MCP channel without polling. Usage: [Claude Code as orchestrator](../guides/claude-code-orchestrator.md).
 
-> **Using Antigravity instead of Claude Code:** On a dev machine running Antigravity (`agy`), pass `--with-antigravity-plugin` to `install.sh`, or after `aibr init` run `aibr plugin install antigravity` and `aibr plugin status antigravity`, then start a new Antigravity session. See [Antigravity as orchestrator](../guides/antigravity-orchestrator.md).
+> **Other orchestrators (Antigravity, Codex CLI, OpenCode):**
+> - **Antigravity (`agy`):** pass `--with-antigravity-plugin` to `install.sh`, or run `aibr plugin install antigravity` and `aibr plugin status antigravity`; see [Antigravity as orchestrator](../guides/antigravity-orchestrator.md).
+> - **Codex CLI (`codex`):** run `aibr plugin install codex` (registers `aibr mcp serve` and `aibridge-dispatch` skill); see [Codex as orchestrator](../guides/codex-orchestrator.md).
+> - **OpenCode (`opencode`):** run `aibr plugin install opencode`; see [OpenCode as orchestrator](../guides/opencode-orchestrator.md).
 
 ## Pair nodes
 
@@ -192,7 +195,7 @@ A revoked peer can only come back through a fresh code (`aibr enroll issue`, the
 | `optional` | Signed requests are verified; unsigned ones still pass on the bearer. | Unsigned bearer reads any job; a signed request reads only the signer's own jobs (`403 not_job_requester`). |
 | `required` | Unsigned → `401 signature_required`; unpinned or revoked key → 403; replay → 401; `source_agent_id` must match the signing key (`403 identity.source_mismatch`). New profiles from `aibr setup`. | Signed requests only, and only the signer's own jobs. |
 
-The operator credential (rules of `aibr approve`, from this host by default) reads every job on every mode. `GET /jobs`, `GET /jobs/:id/events` and `POST /jobs/:id/cancel` always need a signature or the operator credential.
+The operator credential (rules of `aibr approve`, from this host by default) reads every job on every mode. `GET /jobs`, `GET /jobs/:id/events` and `POST /jobs/:id/cancel` always need a signature or the operator credential. `POST /jobs/events` (since 3.3.0) always requires a verified ed25519 signature (`RequestIdentityGuard` with `{ requireSigned: true }`), and both `POST /jobs/events` and `POST /report` verify the recorded worker peer (`403 peer_mismatch` otherwise).
 
 To move an older profile to `required`:
 
@@ -271,7 +274,7 @@ On the worker:
 aibr stop --all-jobs --profile staging
 ```
 
-It asks first (`--yes` to skip), then terminates every **running** Claude and script job on the node. Each is failed with "stopped by operator", its requester gets a report, and a `jobs.stopped` entry listing the job ids goes into the approval ledger. It needs the operator token and must run on the worker.
+It asks first (`--yes` to skip), then terminates every **running** job on the node (Claude, Codex, OpenCode, and script jobs). Each is failed with "stopped by operator", its requester gets a report, and a `jobs.stopped` entry listing the job ids goes into the approval ledger. It needs the operator token and must run on the worker.
 
 It does not touch jobs still awaiting approval (reject those) and does not stop the bridge, so new triggers are still accepted. To stop intake as well, stop the service. This is a different command, it needs no operator token, and it writes no ledger entry:
 
@@ -371,13 +374,15 @@ Rotate the worker key on every orchestrator it pairs with; an orchestrator still
 
 ## Capability profiles
 
-A profile in `capability_profiles` is the whole permission set of a job. A capability that is not a key there is refused with 403. Fields: `allow`, `deny`, `max_budget_usd`, `max_turns`, `timeout_s`, `requires_approval`, `script`, `pre`, `post`, `model`, `append_system_prompt`. Example of an approval-gated write profile:
+A profile in `capability_profiles` is the whole permission set of a job. A capability that is not a key there, or lacks an explicit section for the active worker runtime (`claude`, `codex`, or `opencode`), is refused with `403`. Top-level shared fields: `requires_approval`, `max_budget_usd`, `timeout_s`, `script`, `pre`, `post`, `model`, `append_system_prompt` (legacy top-level `allow`/`deny`/`max_turns` apply only to `claude`, never `codex` or `opencode`). Example of an approval-gated Claude write profile:
 
 ```jsonc
 "fix-on-branch": {
-  "allow": ["Read", "Grep", "Glob", "Edit", "Write", "Bash(npm test)", "Bash(npm test *)",
-            "Bash(git add *)", "Bash(git commit *)", "Bash(git push origin aibr/*)"],
-  "deny":  ["Bash(git push origin main*)", "Bash(git push --force*)"],
+  "claude": {
+    "allow": ["Read", "Grep", "Glob", "Edit", "Write", "Bash(npm test)", "Bash(npm test *)",
+              "Bash(git add *)", "Bash(git commit *)", "Bash(git push origin aibr/*)"],
+    "deny":  ["Bash(git push origin main*)", "Bash(git push --force*)"]
+  },
   "requires_approval": true,
   "max_budget_usd": 3,
   "timeout_s": 1800,
@@ -385,9 +390,9 @@ A profile in `capability_profiles` is the whole permission set of a job. A capab
 }
 ```
 
-Every launch is `claude -p` with `--permission-mode dontAsk`, the profile's rules as `--allowedTools` / `--disallowedTools`, `--setting-sources user` and `--strict-mcp-config` (from the node's `claude` block), so a repository's own `.claude/settings.json`, hooks and `.mcp.json` cannot widen what a job may do. Design rules:
+Every `claude` launch is `claude -p` with `--permission-mode dontAsk`, the profile's rules as `--allowedTools` / `--disallowedTools`, `--setting-sources user` and `--strict-mcp-config` (from the node's `claude` block), so a repository's own `.claude/settings.json`, hooks and `.mcp.json` cannot widen what a job may do. Design rules:
 
-- **The safety floor always applies.** `CLAUDE_SAFETY_FLOOR_DENY` in [`src/runtime/claude-job-runner.ts`](../../src/runtime/claude-job-runner.ts) is unioned into every profile's `deny`, and Claude Code evaluates deny before allow, so no `allow` entry (not even a bare `Bash` or `Read`) re-opens it. It denies reading `.env*` files, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc` and Claude Code's credentials file; reading or editing AIBridge's config, data and state directories (default XDG paths only); editing `~/.claude/**`; and `curl`, `wget`, `ssh`, `scp` and `sudo` in the shell. It is defence in depth, not a sandbox: the OS user is the boundary.
+- **The safety floor always applies.** `CLAUDE_SAFETY_FLOOR_DENY` in [`src/runtime/claude-driver.ts`](../../src/runtime/claude-driver.ts) is unioned into every profile's `deny`, and Claude Code evaluates deny before allow, so no `allow` entry (not even a bare `Bash` or `Read`) re-opens it. It denies reading `.env*` files, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc` and Claude Code's credentials file; reading or editing AIBridge's config, data and state directories (default XDG paths only); editing `~/.claude/**`; and `curl`, `wget`, `ssh`, `scp` and `sudo` in the shell. It is defence in depth, not a sandbox: the OS user is the boundary.
 - **A chained shell command is denied as a whole.** Claude Code checks every sub-command of a line, so `npm test; echo $?` or `npm test && cat out.log` is refused when only `npm test` is allowed. Do not "fix" that by allowing `cat` or `echo`: a shell that can `cat` reads files the `Read(...)` denies protect. Tell the job how to work instead (`append_system_prompt`, as the default `run-tests` profile does) and let it use the `Read`/`Grep`/`Glob` tools.
 - **`dontAsk` fails silently on a narrow profile.** Anything outside `allow` is refused without a prompt. Watch `usage.permissionDenials` in the job record and widen the profile deliberately, one rule at a time.
 - **`max_budget_usd` is a soft cap.** It becomes `--max-budget-usd`, a client-side cost estimate (subagents included) that Claude Code checks after each turn. A run stops at the first turn boundary past the cap, so it can overshoot by up to one turn's cost; check `totalCostUsd`. `timeout_s` is the hard stop.

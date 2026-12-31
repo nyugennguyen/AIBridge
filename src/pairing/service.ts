@@ -124,11 +124,11 @@ function resolveGrantedCapabilities(config: BridgeConfig, requested: readonly st
     if (profiles.includes("investigate")) return ["investigate"]
     throw new PairingError("Name the capabilities to grant, e.g. --capabilities investigate,run-tests.", "capabilities_required")
   }
-  if ((config.runtime?.kind ?? "opencode") === "claude") {
+  if (profiles.length > 0 || (config.runtime?.kind ?? "opencode") === "claude") {
     const unknown = wanted.filter((c) => !profiles.includes(c))
     if (unknown.length > 0) {
       throw new PairingError(
-        `Unknown capability ${unknown.join(", ")}: this Claude worker defines ${profiles.join(", ") || "no capability_profiles"}.`,
+        `Unknown capability ${unknown.join(", ")}: this worker defines ${profiles.join(", ") || "no capability_profiles"}.`,
         "capability_unknown",
       )
     }

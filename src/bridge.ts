@@ -1,4 +1,5 @@
 import { join } from "node:path"
+import { startEgressOutboxDrain } from "./callback/reporter.js"
 import { resolveAcceptJobs } from "./config/schemas.js"
 import { createRuntime, type RuntimeOptions } from "./ingress/runtime.js"
 import { FileApprovalLedger } from "./jobs/approval-ledger.js"
@@ -35,6 +36,8 @@ export interface BridgeOptions extends RuntimeOptions {
   readonly profileName?: string
   /** Period of the deadline sweep while the bridge runs. Default 60 s; tests shorten it. */
   readonly sweepIntervalMs?: number
+  /** Period of the background egress outbox drain loop. Default 5 s; tests shorten it. */
+  readonly egressDrainIntervalMs?: number
   /** The bridge log (`aibr serve` passes its file logger): job cancels are recorded here with the caller. */
   readonly log?: AppDependencies["log"]
 }
@@ -73,7 +76,10 @@ export async function startBridge(options: BridgeOptions): Promise<BridgeInstanc
 }
 
 async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeInstance> {
-  const runtime = await createRuntime(options)
+  const runtime = await createRuntime({
+    ...options,
+    ...(options.profileName !== undefined ? { profileName: options.profileName } : {}),
+  })
   let app: FastifyInstance
   let shadowMirror: ShadowIngressMirror | undefined
   let ingressMode: "engine" | "router"
@@ -220,6 +226,11 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
       void runtime.reportTerminalJob(job)
     }
   }
+  const stopEgressDrain = startEgressOutboxDrain({
+    callbackReporter: runtime.callbackReporter,
+    bearerToken: options.bearerToken,
+    ...(options.egressDrainIntervalMs !== undefined ? { intervalMs: options.egressDrainIntervalMs } : {}),
+  })
   const stopWakeDispatcher = wakeDispatcher.start()
   const stopWatchdog = startWorkerLostWatchdog({
     ledger: dispatchLedger,
@@ -230,6 +241,7 @@ async function startBridgeHoldingLock(options: BridgeOptions): Promise<BridgeIns
   app.addHook("onClose", async () => {
     stopWatchdog()
     stopWakeDispatcher()
+    stopEgressDrain()
     wakeOutbox.close()
   })
 

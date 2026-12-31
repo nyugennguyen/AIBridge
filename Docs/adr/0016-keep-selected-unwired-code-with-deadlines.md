@@ -24,6 +24,8 @@ The product direction (3.2.0 plan section 2) is an orchestrator per project, mem
    | `src/notifications` (without `consumer.ts`) | V5 Discord and Telegram | 3.5.0 | 3.6.0 |
 
    `src/memory/redaction` is wired in 3.2.0 (secret filter on job results) and needs no entry.
+
+   **3.3.0 status update:** All 3.3.0 wire deadlines were met — `src/memory` handoff writing (`src/memory/handoff-writer.ts`), `src/orchestration/event-store` (`SqliteJobEventLog` / `events.sqlite`), `src/runtime/codex-adapter.ts` (`CodexDriver`), and `src/runtime/discovery.ts` (`aibr doctor` / `GET /health` `installed_runtimes`) are now wired into the runtime. Dead `src/memory/store.ts` and `src/memory/types.ts` were removed, and the remaining V3-only `src/memory` files (`workflow.ts`, `index.ts`, `redaction/corpus.ts`, `redaction/index.ts`) were split into explicit exemptions with `wireDeadline: 3.4.0` and `deleteDeadline: 3.5.0` in `scripts/docs/reachability-exemptions.json`.
 3. Tag the last commit that still contains the removed kernel and mesh as `archive/kernel-mesh-3.1.1`, so the design can be recovered.
 4. Add a reachability check (`bun run docs:reachability`, part of `docs:check`) with an exemption list in `scripts/docs/reachability-exemptions.json`. It warns when a directory has 500 or more unreachable lines that no exemption covers. It fails when an exemption is past its wire deadline (compared with the `package.json` version) and its code is still unreachable: wire it, extend the deadline with a reason, or delete it.
 

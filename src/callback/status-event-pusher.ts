@@ -86,12 +86,17 @@ export interface StatusEventPusherOptions {
 
 export class StatusEventPusher {
   private readonly nowMs: () => number
+  private readonly deliveryChains = new Map<string, Promise<void>>()
 
   constructor(private readonly options: StatusEventPusherOptions) {
     this.nowMs = options.nowMs ?? Date.now
   }
 
-  async push(job: JobRecord, event: JobEvent): Promise<EgressOutboxRow | undefined> {
+  /**
+   * Synchronously validates destination origin and persists the status event
+   * row in the durable egress outbox under `job-event:<job_id>:<seq>`.
+   */
+  enqueue(job: JobRecord, event: JobEvent): EgressOutboxRow | undefined {
     const nowMs = this.nowMs()
     const payload = buildJobStatusEvent({
       job,
@@ -102,9 +107,8 @@ export class StatusEventPusher {
     const destinationUrl = jobEventsDestinationUrl(job.trigger.callback_url)
     const outboxId = statusEventOutboxId(job.id, event.seq)
 
-    let row: EgressOutboxRow
     try {
-      row = this.options.outboxStore.enqueuePayload({
+      return this.options.outboxStore.enqueuePayload({
         outboxId,
         jobId: job.id,
         destinationUrl,
@@ -116,22 +120,64 @@ export class StatusEventPusher {
       if (error instanceof UnlistedOriginError) return undefined
       throw error
     }
+  }
 
-    const claimed = this.options.outboxStore.claimById(row.outbox_id, nowMs)
-    if (claimed.row !== null) {
-      await this.options.outboxStore.deliverClaimedRow(
-        claimed.row,
-        claimed.token,
-        this.options.bearerToken,
-        {
-          ...(this.options.fetcher !== undefined ? { fetcher: this.options.fetcher } : {}),
-          ...(this.options.signer !== undefined ? { signer: this.options.signer } : {}),
-          ...(this.options.requestTimeoutMs !== undefined ? { timeoutMs: this.options.requestTimeoutMs } : {}),
-          nowMs,
-          treat404AsTerminal: true,
-        },
-      )
+  /**
+   * Serializes HTTP delivery per `job_id` so concurrent transitions for the
+   * same job never deliver out-of-order `seq` numbers over the wire.
+   */
+  deliverInOrder(row: EgressOutboxRow): Promise<EgressOutboxRow | undefined> {
+    const jobId = row.job_id
+    const previous = this.deliveryChains.get(jobId) ?? Promise.resolve()
+    const delivery = previous.then(async (): Promise<EgressOutboxRow | undefined> => {
+      const nowMs = this.nowMs()
+      const claimed = this.options.outboxStore.claimById(row.outbox_id, nowMs)
+      if (claimed.row !== null) {
+        await this.options.outboxStore.deliverClaimedRow(
+          claimed.row,
+          claimed.token,
+          this.options.bearerToken,
+          {
+            ...(this.options.fetcher !== undefined ? { fetcher: this.options.fetcher } : {}),
+            ...(this.options.signer !== undefined ? { signer: this.options.signer } : {}),
+            ...(this.options.requestTimeoutMs !== undefined ? { timeoutMs: this.options.requestTimeoutMs } : {}),
+            nowMs,
+            treat404AsTerminal: true,
+          },
+        )
+      }
+      return this.options.outboxStore.get(row.outbox_id) ?? row
+    })
+    const tail = delivery.then(
+      () => undefined,
+      () => undefined,
+    )
+    this.deliveryChains.set(jobId, tail)
+    void tail.then(() => {
+      if (this.deliveryChains.get(jobId) === tail) {
+        this.deliveryChains.delete(jobId)
+      }
+    })
+    return delivery
+  }
+
+  /**
+   * Persists the event synchronously first, then schedules serialized HTTP
+   * delivery in the background without blocking the caller on network I/O.
+   */
+  enqueueAndDeliver(
+    job: JobRecord,
+    event: JobEvent,
+  ): { readonly row: EgressOutboxRow | undefined; readonly delivered: Promise<EgressOutboxRow | undefined> } {
+    const row = this.enqueue(job, event)
+    if (row === undefined) {
+      return { row: undefined, delivered: Promise.resolve(undefined) }
     }
-    return this.options.outboxStore.get(row.outbox_id) ?? row
+    return { row, delivered: this.deliverInOrder(row) }
+  }
+
+  async push(job: JobRecord, event: JobEvent): Promise<EgressOutboxRow | undefined> {
+    const { row, delivered } = this.enqueueAndDeliver(job, event)
+    return row !== undefined ? delivered : undefined
   }
 }

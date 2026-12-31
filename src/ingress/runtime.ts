@@ -103,6 +103,8 @@ export interface RuntimeOptions {
    */
   readonly operatorToken?: string | null
   readonly environment: Record<string, string>
+  /** The profile being served; included in `approve_hint` on status pushes. */
+  readonly profileName?: string
   /** Where startup actions are logged (the orphaned-process pass). Default: stderr. */
   readonly log?: (level: "info" | "warn" | "error", message: string) => void
   readonly deps?: {
@@ -189,6 +191,8 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
 
   await mkdir(options.stateDir, { recursive: true })
   const eventStore = SqliteEventStore.open({ path: join(options.stateDir, "events.sqlite") })
+  const ownsEgressOutbox = options.deps?.egressOutboxStore === undefined
+  let egressOutboxStore: EgressOutboxStore | undefined
   try {
     // Every error stored on a job is served by `GET /jobs/:id` and, for jobs
     // without a runtime result (OpenCode), is the `/report` summary. Text from
@@ -206,22 +210,25 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
       redact: (text) => redactSecretsFromText(text, knownSecrets),
     })
     await jobEvents.importAllLegacyFiles()
-    const egressOutboxStore =
+    const resolvedEgressOutbox =
       options.deps?.egressOutboxStore ??
       new EgressOutboxStore(join(options.stateDir, "egress_outbox.db"))
+    egressOutboxStore = resolvedEgressOutbox
     const signer = createProfileRequestSigner({ stateDir: options.stateDir, agentId: config.agent_id })
     const statusEventPusher = new StatusEventPusher({
       agentId: config.agent_id,
       agents: config.agents,
-      outboxStore: egressOutboxStore,
+      outboxStore: resolvedEgressOutbox,
       bearerToken: options.bearerToken,
       signer,
+      ...(options.profileName !== undefined ? { profileName: options.profileName } : {}),
     })
     const jobManager = new JobManager(new JsonFileJobStore(join(options.stateDir, "jobs")), {
       redactError: (text) => redactSecretsFromText(text, knownSecrets),
       events: jobEvents,
-      onStatusEvent: async (job, event) => {
-        await statusEventPusher.push(job, event)
+      onStatusEvent: (job, event) => {
+        const { delivered } = statusEventPusher.enqueueAndDeliver(job, event)
+        void delivered.catch(() => undefined)
       },
     })
     const taskGraphSyncer = new FileTaskGraphSyncer(join(options.stateDir, "tasks.md"))
@@ -229,7 +236,7 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
       attempts: config.timeouts.callback_retry_attempts,
       baseDelayMs: 250,
       agents: config.agents,
-      outboxStore: egressOutboxStore,
+      outboxStore: resolvedEgressOutbox,
       // Phase 3: reports are signed with this node's key when it has one.
       signer,
     })
@@ -437,7 +444,7 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
       taskGraphSyncer,
       callbackReporter,
       eventStore,
-      egressOutboxStore,
+      egressOutboxStore: resolvedEgressOutbox,
       ...(claudeJobRunner ? { claudeJobRunner } : {}),
       ...(jobRunner ? { jobRunner } : {}),
       ...(repoWorkspaces ? { repoWorkspaces } : {}),
@@ -449,6 +456,9 @@ export async function createRuntime(options: RuntimeOptions): Promise<Runtime> {
       installedRuntimes,
     }
   } catch (error) {
+    if (ownsEgressOutbox) {
+      egressOutboxStore?.close()
+    }
     eventStore.close()
     throw error
   }

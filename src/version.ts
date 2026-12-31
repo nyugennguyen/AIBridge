@@ -9,4 +9,4 @@
  * match `package.json`, which catches the mismatch in the one direction that
  * matters.
  */
-export const CLI_VERSION = "3.2.4"
+export const CLI_VERSION = "3.3.0"

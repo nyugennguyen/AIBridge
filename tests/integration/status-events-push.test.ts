@@ -3,11 +3,13 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { EgressOutboxStore } from "../../src/callback/egress-outbox.js"
-import { CallbackReporter } from "../../src/callback/reporter.js"
+import { CallbackReporter, startEgressOutboxDrain } from "../../src/callback/reporter.js"
 import { StatusEventPusher, statusEventOutboxId } from "../../src/callback/status-event-pusher.js"
 import { FileDispatchLedger } from "../../src/jobs/dispatch-ledger.js"
 import { JobManager } from "../../src/jobs/manager.js"
+import { SqliteJobEventLog } from "../../src/jobs/sqlite-event-log.js"
 import { JsonFileJobStore } from "../../src/jobs/store.js"
+import { SqliteEventStore } from "../../src/orchestration/event-store/index.js"
 import { loadOrCreateNodeKey } from "../../src/pairing/files.js"
 import { FilePeerStore } from "../../src/pairing/peer-store.js"
 import { publicNodeKeyOf } from "../../src/mesh/identity/node-key.js"
@@ -472,5 +474,214 @@ describe("POST /jobs/events & StatusEventPusher (3.3-E4-T3, ADR 0018)", () => {
     expect(entry?.last_status).toBe("running")
     expect(entry?.last_event_seq).toBe(0)
     expect(entry?.error).toBeUndefined()
+  })
+
+  it("persists status events synchronously on transition and drains pending + stale rows in seq order via startEgressOutboxDrain", async () => {
+    const h = await makeSignedHarness()
+    await h.orchLedger.recordDispatch({ job_id: "job_drain", peer: "worker-node", status: "accepted" })
+    const appliedEvents: Array<{ job_id: string; seq: number; status: string }> = []
+    const orchApp = createApp({
+      config: h.orchConfig,
+      bearerToken: TOKEN,
+      jobManager: new JobManager(new JsonFileJobStore(join(h.orchState, "jobs"))),
+      opencodeClient: new FakeOpencodeClient(),
+      callbackReporter: new CallbackReporter({ attempts: 1, baseDelayMs: 1 }),
+      monitorSession: async () => undefined,
+      taskGraphSyncer: new FakeTaskGraphSyncer(),
+      requestIdentity: createRequestIdentityGuard({ mode: "off", peers: h.orchPeers }),
+      dispatchLedger: h.orchLedger,
+      onDispatchEventApplied: (entry, ev) => {
+        appliedEvents.push({ job_id: entry.job_id, seq: ev.seq, status: entry.last_status })
+      },
+    } as Parameters<typeof createApp>[0])
+
+    const eventStore = SqliteEventStore.open({ path: join(h.workerState, "events.sqlite") })
+    const outbox = new EgressOutboxStore(join(h.workerState, "egress_outbox.db"))
+    const signer = createProfileRequestSigner({ stateDir: h.workerState, agentId: "worker-node" })
+    const jobEvents = new SqliteJobEventLog(eventStore, { legacyJobsDir: join(h.workerState, "jobs") })
+
+    // Fixed timestamp in the past so same-ms rowid ordering AND immediate drain retry after 503 are exercised deterministically.
+    const fixedPastMs = Date.now() - 60_000
+    let requesterHealthy = false
+    const deliveredSeqs: number[] = []
+    const inflightDeliveries: Array<Promise<unknown>> = []
+
+    const fetcher = async (url: string, init?: RequestInit): Promise<Response> => {
+      if (!requesterHealthy) {
+        return new Response("unavailable", { status: 503 })
+      }
+      const parsedPayload = JSON.parse(String(init?.body ?? "{}")) as { seq?: number }
+      if (typeof parsedPayload.seq === "number") {
+        deliveredSeqs.push(parsedPayload.seq)
+      }
+      const injected = await orchApp.inject({
+        method: "POST",
+        url: new URL(url).pathname,
+        headers: {
+          ...(init?.headers as Record<string, string>),
+          host: new URL(url).host,
+        },
+        payload: String(init?.body ?? ""),
+      })
+      return new Response(injected.body, {
+        status: injected.statusCode,
+        headers: { "content-type": "application/json" },
+      })
+    }
+
+    const pusher = new StatusEventPusher({
+      agentId: "worker-node",
+      agents: [{ id: "orch-node", url: "http://127.0.0.1:8787" }],
+      outboxStore: outbox,
+      bearerToken: TOKEN,
+      signer,
+      fetcher,
+      nowMs: () => fixedPastMs,
+    })
+
+    const manager = new JobManager(new JsonFileJobStore(join(h.workerState, "jobs")), {
+      events: jobEvents,
+      onStatusEvent: (job, event) => {
+        const { delivered } = pusher.enqueueAndDeliver(job, event)
+        inflightDeliveries.push(delivered)
+      },
+    })
+
+    const trigger = {
+      job_id: "job_drain",
+      source_agent_id: "orch-node",
+      target_agent_id: "worker-node",
+      capability: "testing",
+      project_dir: "/srv/app",
+      prompt: "run",
+      callback_url: "http://127.0.0.1:8787/report",
+      timeout_seconds: 60,
+    }
+
+    await manager.createJob(trigger)
+    expect(outbox.get(statusEventOutboxId("job_drain", 1))).not.toBeNull()
+    await manager.markRunning("job_drain")
+    expect(outbox.get(statusEventOutboxId("job_drain", 2))).not.toBeNull()
+    await manager.markCompleted("job_drain")
+    expect(outbox.get(statusEventOutboxId("job_drain", 3))).not.toBeNull()
+
+    await Promise.all(inflightDeliveries)
+    expect(outbox.getByJobId("job_drain").map((row) => row.status)).toEqual(["pending", "pending", "pending"])
+    expect(outbox.getByJobId("job_drain").map((row) => row.outbox_id)).toEqual([
+      statusEventOutboxId("job_drain", 1),
+      statusEventOutboxId("job_drain", 2),
+      statusEventOutboxId("job_drain", 3),
+    ])
+
+    // Simulate a stale 'sending' row left behind by a crashed worker on seq=2.
+    const staleClaim = outbox.claimById(statusEventOutboxId("job_drain", 2), fixedPastMs + 1_000)
+    expect(staleClaim.row?.status).toBe("sending")
+
+    // Requester recovers; background drain should reclaim stale seq=2 and deliver [1, 2, 3] in order.
+    requesterHealthy = true
+    const reporter = new CallbackReporter({
+      attempts: 1,
+      baseDelayMs: 1,
+      outboxStore: outbox,
+      signer,
+      fetcher,
+    })
+    const stopDrain = startEgressOutboxDrain({
+      callbackReporter: reporter,
+      bearerToken: TOKEN,
+      intervalMs: 20,
+    })
+
+    try {
+      const deadline = Date.now() + 2_000
+      while (Date.now() < deadline) {
+        if (outbox.getByJobId("job_drain").every((row) => row.status === "delivered")) break
+        await new Promise((resolve) => setTimeout(resolve, 15))
+      }
+      expect(outbox.getByJobId("job_drain").map((row) => row.status)).toEqual(["delivered", "delivered", "delivered"])
+      expect(deliveredSeqs).toEqual([1, 2, 3])
+      expect(appliedEvents.map((ev) => ev.seq)).toEqual([1, 2, 3])
+      expect(appliedEvents.filter((ev) => ev.status === "completed")).toHaveLength(1)
+      expect(await h.orchLedger.get("job_drain")).toMatchObject({ last_status: "completed", last_event_seq: 3 })
+    } finally {
+      stopDrain()
+      outbox.close()
+      eventStore.close()
+    }
+  })
+
+  it("serializes per-job HTTP delivery in StatusEventPusher.enqueueAndDeliver", async () => {
+    const root = await mkdtemp(join(tmpdir(), "aibr-status-order-"))
+    const outbox = new EgressOutboxStore(join(root, "egress.db"))
+    const events: string[] = []
+    let releaseFirst: (() => void) | undefined
+    let markFirstStarted: (() => void) | undefined
+    const firstStarted = new Promise<void>((resolve) => {
+      markFirstStarted = resolve
+    })
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+
+    const fetcher = async (_url: string, init?: RequestInit): Promise<Response> => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { seq: number }
+      events.push(`start:${body.seq}`)
+      if (body.seq === 1) {
+        markFirstStarted?.()
+        await firstGate
+      }
+      events.push(`end:${body.seq}`)
+      return new Response(JSON.stringify({ accepted: true, duplicate: false }), {
+        status: 202,
+        headers: { "content-type": "application/json" },
+      })
+    }
+
+    const pusher = new StatusEventPusher({
+      agentId: "worker-node",
+      agents: [{ id: "orch-node", url: "http://127.0.0.1:8787" }],
+      outboxStore: outbox,
+      bearerToken: TOKEN,
+      fetcher,
+    })
+
+    const baseJob = {
+      id: "job_serial",
+      trigger: {
+        job_id: "job_serial",
+        source_agent_id: "orch-node",
+        target_agent_id: "worker-node",
+        capability: "testing",
+        project_dir: "/srv/app",
+        prompt: "hi",
+        callback_url: "http://127.0.0.1:8787/report",
+        timeout_seconds: 60,
+      },
+      createdAt: "2026-12-26T00:00:00.000Z",
+      updatedAt: "2026-12-26T00:00:01.000Z",
+    }
+
+    const r1 = pusher.enqueueAndDeliver(
+      { ...baseJob, status: "running" },
+      { job_id: "job_serial", seq: 1, at: "2026-12-26T00:00:01.000Z", type: "status", data: { status: "running" } },
+    )
+    const r2 = pusher.enqueueAndDeliver(
+      { ...baseJob, status: "completed" },
+      { job_id: "job_serial", seq: 2, at: "2026-12-26T00:00:02.000Z", type: "status", data: { status: "completed" } },
+    )
+
+    // Both rows persisted synchronously before either HTTP response returns.
+    expect(r1.row?.outbox_id).toBe(statusEventOutboxId("job_serial", 1))
+    expect(r2.row?.outbox_id).toBe(statusEventOutboxId("job_serial", 2))
+
+    await firstStarted
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(events).toEqual(["start:1"])
+
+    releaseFirst?.()
+    await Promise.all([r1.delivered, r2.delivered])
+    expect(events).toEqual(["start:1", "end:1", "start:2", "end:2"])
+
+    outbox.close()
   })
 })

@@ -155,7 +155,7 @@ export class JobManager {
     // one id, or of ids differing only in case: exactly one succeeds).
     await (this.store.create !== undefined ? this.store.create(job) : this.store.save(job))
     const stored = await appendJobEvent(this.events, id, { type: "status", data: { status: job.status } })
-    this.notifyStatusEvent(job, stored)
+    await this.notifyStatusEvent(job, stored)
     return job
   }
 
@@ -560,15 +560,15 @@ export class JobManager {
         type: "status",
         data: { status, from: current.status, ...(terminal && next.error !== undefined ? { error: next.error } : {}) },
       })
-      this.notifyStatusEvent(next, stored)
+      await this.notifyStatusEvent(next, stored)
     }
     return next
   }
 
-  private notifyStatusEvent(job: JobRecord, event: JobEvent | undefined): void {
+  private async notifyStatusEvent(job: JobRecord, event: JobEvent | undefined): Promise<void> {
     if (event === undefined || this.onStatusEvent === undefined || job.trigger.capability === PING_CAPABILITY) return
     try {
-      void Promise.resolve(this.onStatusEvent(job, event)).catch(() => undefined)
+      await this.onStatusEvent(job, event)
     } catch {
       /* status push is advisory; never fail the job transition */
     }
